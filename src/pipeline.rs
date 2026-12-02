@@ -1,0 +1,210 @@
+//! After-capture tasks (ShareX's "after capture" list), run in order.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+
+use crate::capture::Image;
+use crate::config::{BuiltinTask, Config, Task};
+use crate::encode::{self, Format};
+use crate::geometry::Rect;
+use crate::{paths, tr, trf};
+
+pub struct Outcome {
+    pub path: Option<PathBuf>,
+}
+
+pub fn run(cfg: &Config, workflow: &str, image: &Image, tasks: &[Task]) -> Result<Outcome> {
+    let fmt = cfg.capture.format;
+    let has = |t: BuiltinTask| tasks.contains(&Task::Builtin(t));
+    let saves = has(BuiltinTask::Save);
+    let notifies = has(BuiltinTask::Notify);
+    let needs_file =
+        saves || has(BuiltinTask::ClipboardPath) || tasks.iter().any(|t| matches!(t, Task::Command { .. }));
+
+    // The clipboard always gets PNG: paste targets rarely accept JXL/AVIF. Notifications
+    // need a thumbnail the notification daemon can certainly decode, so PNG as well.
+    let needs_png = has(BuiltinTask::Clipboard) || (notifies && !(saves && fmt == Format::Png)) || fmt == Format::Png;
+    let png = if needs_png { Some(image.encode_png()?) } else { None };
+
+    // Tasks that need a path get one even without "save": a file in the cache dir.
+    let path = if needs_file {
+        let bytes = match (&png, fmt) {
+            (Some(p), Format::Png) => p.clone(),
+            _ => encode::encode(image, fmt, cfg.capture.quality)?,
+        };
+        Some(if saves { save(cfg, workflow, &bytes)? } else { cache_file(&format!("last.{}", fmt.ext()), &bytes)? })
+    } else {
+        None
+    };
+    let thumb = if !notifies {
+        None
+    } else if saves && fmt == Format::Png {
+        path.clone()
+    } else {
+        Some(cache_file("thumbnail.png", png.as_deref().unwrap_or_default())?)
+    };
+
+    let mut errors = Vec::new();
+    for task in tasks {
+        let res = match task {
+            Task::Builtin(BuiltinTask::Save) => Ok(()),
+            Task::Builtin(BuiltinTask::Clipboard) => wl_copy("image/png", png.as_deref().unwrap_or_default()),
+            Task::Builtin(BuiltinTask::ClipboardPath) => {
+                wl_copy("text/plain;charset=utf-8", path.as_ref().unwrap().to_string_lossy().as_bytes())
+            }
+            Task::Builtin(BuiltinTask::Notify) => {
+                notify(thumb.as_deref().unwrap(), path.as_deref().filter(|_| saves), image)
+            }
+            Task::Command { command } => run_command(command, path.as_deref().unwrap()),
+        };
+        if let Err(e) = res {
+            errors.push(format!("{task:?}: {e:#}"));
+        }
+    }
+
+    if cfg.history {
+        if let Err(e) = append_history(workflow, path.as_deref().filter(|_| saves), image) {
+            errors.push(format!("history: {e:#}"));
+        }
+    }
+    if !errors.is_empty() {
+        bail!("{}\n  {}", tr!("часть задач не выполнилась:", "some tasks failed:"), errors.join("\n  "));
+    }
+    Ok(Outcome { path: path.filter(|_| saves) })
+}
+
+fn cache_file(name: &str, bytes: &[u8]) -> Result<PathBuf> {
+    let dir = paths::cache_dir();
+    std::fs::create_dir_all(&dir)?;
+    let p = dir.join(name);
+    std::fs::write(&p, bytes)?;
+    Ok(p)
+}
+
+/// File name for a capture: the strftime pattern, minus any image extension it carries,
+/// plus the extension of the configured format.
+pub fn file_name(cfg: &Config, workflow: &str) -> String {
+    let rendered = chrono::Local::now().format(&cfg.capture.filename.replace("{workflow}", workflow)).to_string();
+    let stem = match rendered.rsplit_once('.') {
+        Some((stem, ext)) if encode::KNOWN_EXTS.contains(&ext.to_ascii_lowercase().as_str()) => stem.to_string(),
+        _ => rendered,
+    };
+    format!("{stem}.{}", cfg.capture.format.ext())
+}
+
+fn save(cfg: &Config, workflow: &str, bytes: &[u8]) -> Result<PathBuf> {
+    let dir = paths::expand(&cfg.capture.save_dir);
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let name = file_name(cfg, workflow);
+    let mut path = dir.join(&name);
+    // Two captures in the same second must not overwrite each other.
+    let mut n = 1;
+    while path.exists() {
+        let p = Path::new(&name);
+        let stem = p.file_stem().unwrap_or_default().to_string_lossy();
+        path = dir.join(format!("{stem}-{n}.{}", cfg.capture.format.ext()));
+        n += 1;
+    }
+    std::fs::write(&path, bytes).with_context(|| format!("writing {}", path.display()))?;
+    Ok(path)
+}
+
+pub fn wl_copy(mime: &str, data: &[u8]) -> Result<()> {
+    // wl-copy forks and keeps serving the selection after we exit.
+    let mut child = Command::new("wl-copy")
+        .args(["--type", mime])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .context(tr!("не запускается wl-copy (нужен wl-clipboard)", "running wl-copy (install wl-clipboard)"))?;
+    child.stdin.take().unwrap().write_all(data)?;
+    let status = child.wait()?;
+    if !status.success() {
+        bail!("wl-copy exited with {status}");
+    }
+    Ok(())
+}
+
+fn notify(thumb: &Path, saved: Option<&Path>, image: &Image) -> Result<()> {
+    let (title, body) = match saved {
+        Some(p) => (tr!("Скриншот сохранён", "Screenshot saved"), format!("{}×{} · {}", image.width, image.height, p.display())),
+        None => (
+            tr!("Скриншот скопирован", "Screenshot copied"),
+            trf!("{}×{} · в буфере обмена", "{}×{} · in the clipboard", image.width, image.height),
+        ),
+    };
+    Command::new("notify-send")
+        .args(["-a", "niriscreen", "-i"])
+        .arg(thumb)
+        .args([title, &body])
+        .spawn()
+        .context("running notify-send")?;
+    Ok(())
+}
+
+fn run_command(command: &str, path: &Path) -> Result<()> {
+    let quoted = format!("'{}'", path.to_string_lossy().replace('\'', r"'\''"));
+    Command::new("sh").arg("-c").arg(command.replace("{path}", &quoted)).spawn().context("spawning command")?;
+    Ok(())
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct HistoryEntry {
+    pub time: String,
+    pub workflow: String,
+    pub path: Option<PathBuf>,
+    pub width: u32,
+    pub height: u32,
+}
+
+fn history_file() -> PathBuf {
+    paths::state_dir().join("history.jsonl")
+}
+
+fn append_history(workflow: &str, path: Option<&Path>, image: &Image) -> Result<()> {
+    let entry = HistoryEntry {
+        time: chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
+        workflow: workflow.into(),
+        path: path.map(Path::to_path_buf),
+        width: image.width,
+        height: image.height,
+    };
+    std::fs::create_dir_all(paths::state_dir())?;
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(history_file())?;
+    writeln!(f, "{}", serde_json::to_string(&entry)?)?;
+    Ok(())
+}
+
+pub fn read_history(limit: usize) -> Result<Vec<HistoryEntry>> {
+    let text = match std::fs::read_to_string(history_file()) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let all: Vec<HistoryEntry> = text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+    Ok(all.into_iter().rev().take(limit).collect())
+}
+
+/// The region `last-region` repeats.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct LastRegion {
+    pub output: String,
+    pub rect: Rect,
+}
+
+pub fn save_last_region(r: &LastRegion) -> Result<()> {
+    std::fs::create_dir_all(paths::state_dir())?;
+    std::fs::write(paths::state_dir().join("last-region.json"), serde_json::to_string(r)?)?;
+    Ok(())
+}
+
+pub fn load_last_region() -> Result<LastRegion> {
+    let p = paths::state_dir().join("last-region.json");
+    let t = std::fs::read_to_string(&p)
+        .context(tr!("последней области ещё нет: сначала сними область", "no previous region yet: capture a region first"))?;
+    Ok(serde_json::from_str(&t)?)
+}
