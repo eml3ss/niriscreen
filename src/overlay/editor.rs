@@ -16,7 +16,10 @@ pub type P = (f64, f64);
 /// Toolbar buttons (and the grip it is dragged by).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Hit {
+    /// The six dots: the only place the toolbar is dragged by.
     Grip,
+    /// Empty space on the panel: swallows clicks, does nothing.
+    Panel,
     /// Region selection (no drawing tool).
     Select,
     /// Drag shapes already drawn.
@@ -45,6 +48,7 @@ impl Hit {
     pub fn tooltip(self) -> String {
         match self {
             Hit::Grip => tr!("Перетащить панель", "Drag the toolbar").into(),
+            Hit::Panel => String::new(),
             Hit::Select => tr!("Выделение области  (S)", "Select a region  (S)").into(),
             Hit::Move => tr!("Перемещение фигур  (V)", "Move shapes  (V)").into(),
             Hit::Tool(t) => format!("{}  ({})", t.label(), t.key().to_ascii_uppercase()),
@@ -229,7 +233,7 @@ impl Editor {
         if !tb.rect.contains(p) {
             return None;
         }
-        tb.buttons.iter().find(|(_, r)| r.contains(p)).map(|(h, _)| *h).or(Some(Hit::Grip))
+        tb.buttons.iter().find(|(_, r)| r.contains(p)).map(|(h, _)| *h).or(Some(Hit::Panel))
     }
 
     pub fn start_toolbar_drag(&mut self, tb: &Toolbar, p: P) {
@@ -398,6 +402,10 @@ mod tests {
         for (h, r) in &tb.buttons {
             assert_eq!(e.hit(&tb, (r.x + r.w / 2.0, r.y + r.h / 2.0)), Some(*h));
         }
+        // Gaps between buttons are panel, not grip: only the dots drag it.
+        let (_, sel) = tb.buttons[1];
+        assert_eq!(e.hit(&tb, (sel.x - 1.5, sel.y + 4.0)), Some(Hit::Panel));
+        assert_eq!(e.hit(&tb, (tb.rect.x + 2.0, tb.rect.y + 2.0)), Some(Hit::Panel));
         assert_eq!(tb.buttons[1].0, Hit::Select, "selection comes first after the grip");
         assert_eq!(tb.buttons[2].0, Hit::Move);
     }

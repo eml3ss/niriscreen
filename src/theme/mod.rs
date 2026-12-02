@@ -51,9 +51,10 @@ pub struct Theme {
     pub magnifier: Magnifier,
     /// Show the key hint bar at the bottom of the screen.
     pub hints: bool,
-    /// Small squares on the selection's corners and sides. Resizing by dragging the edges
-    /// works either way.
+    /// Small squares on the selection's corners and sides.
     pub handles: bool,
+    /// Full-screen crosshair lines through the cursor while selecting.
+    pub crosshair_lines: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -92,13 +93,15 @@ impl Default for Theme {
             magnifier: Magnifier::default(),
             hints: true,
             handles: true,
+            crosshair_lines: true,
         }
     }
 }
 
 impl Default for FontSpec {
     fn default() -> Self {
-        Self { family: "sans-serif".into(), size: 13.0 }
+        // fontconfig falls back to the system sans-serif where it is not installed.
+        Self { family: "Adwaita Sans".into(), size: 13.0 }
     }
 }
 

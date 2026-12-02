@@ -252,7 +252,7 @@ pub fn items(s: &Scene) -> Vec<Item> {
     }
 
     if let Some((cx, cy)) = s.cursor {
-        if s.selection.is_none() {
+        if s.selection.is_none() && t.crosshair_lines {
             out.push(Item::HLine(cy.floor() as f32));
             out.push(Item::VLine(cx.floor() as f32));
         }
@@ -650,7 +650,7 @@ fn icon(tg: &mut Target, hit: Hit, cx: f32, cy: f32, c: Color) {
             tg.stroke_path(seg(&[(-6.0, -6.0), (6.0, 6.0)]), &p, &line);
             tg.stroke_path(seg(&[(6.0, -6.0), (-6.0, 6.0)]), &p, &line);
         }
-        Hit::Grip | Hit::Swatch(_) => {}
+        Hit::Grip | Hit::Panel | Hit::Swatch(_) => {}
     }
 }
 

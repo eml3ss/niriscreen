@@ -121,7 +121,7 @@ click the active tool again) and select the region:
 | Blur, Pixelate | B, X | strength / block size |
 
 Also on the toolbar: seven colours (the first is the theme accent), undo / redo (Ctrl+Z,
-Ctrl+Y or Ctrl+Shift+Z; moves are undone too) and close (Esc). Drag the grip on the left to move it. Right click
+Ctrl+Y or Ctrl+Shift+Z; moves are undone too) and close (Esc). Drag the six dots on the left to move it (only they move it). Right click
 drops the shape being drawn. Tool keys match physical keys, so they work in any layout.
 
 Annotations are vector data in global coordinates: they work on a selection spanning
@@ -142,10 +142,11 @@ screenshot. `capture.editor = false` (or the switch in the settings) hides the t
   "border_width": 2.0,
   "handle_size": 7.0,
   "corner_radius": 6.0,
-  "font": { "family": "sans-serif", "size": 13.0 },
+  "font": { "family": "Adwaita Sans", "size": 13.0 },
   "magnifier": { "enabled": true, "pixels": 15, "zoom": 8 },
   "hints": true,
-  "handles": true
+  "handles": true,
+  "crosshair_lines": true
 }
 ```
 
@@ -154,7 +155,7 @@ the path is relative to the theme file). A missing base file counts as empty. Th
 generated palettes: let any theming tool write a colours-only file from its own template and keep
 your sizes and overrides in `theme.json`. Edits to either file apply to an open overlay at once.
 
-`window_highlight` and `crosshair` default to `accent` at 18% and 45% opacity. `handles: false` hides the squares on the selection frame (dragging the edges still resizes).
+`window_highlight` and `crosshair` default to `accent` at 18% and 45% opacity. `handles: false` hides the squares on the selection frame, `crosshair_lines: false` the full-screen crosshair.
 Colours: `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`.
 
 ## Building

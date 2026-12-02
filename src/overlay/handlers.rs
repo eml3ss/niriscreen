@@ -111,6 +111,7 @@ impl App {
                 if let Some(hit) = e.hit(&tb, g) {
                     match hit {
                         Hit::Grip => e.start_toolbar_drag(&tb, g),
+                        Hit::Panel => {}
                         Hit::Select => e.pick(Mode::Select),
                         Hit::Move => e.pick(Mode::Move),
                         Hit::Tool(t) => e.pick(Mode::Draw(t)),
@@ -177,6 +178,7 @@ impl App {
             Some(e) => match (e.drag, e.hover, e.mode) {
                 (Some(Drag::Toolbar { .. } | Drag::Shape { .. }), _, _) => CursorIcon::Grabbing,
                 (_, Some(Hit::Grip), _) => CursorIcon::Grab,
+                (_, Some(Hit::Panel), _) => CursorIcon::Default,
                 (_, Some(_), _) => CursorIcon::Pointer,
                 (_, None, Mode::Move) if e.hover_shape.is_some() => CursorIcon::Grab,
                 (_, None, Mode::Move) => CursorIcon::Default,

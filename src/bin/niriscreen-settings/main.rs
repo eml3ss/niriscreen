@@ -157,6 +157,12 @@ impl Ctx {
 
 fn build_window(app: &adw::Application) {
     gtk::Window::set_default_icon_name("niriscreen");
+    // Same typeface as the overlay, whatever the desktop's UI font is.
+    let css = gtk::CssProvider::new();
+    css.load_from_string("window { font-family: \"Adwaita Sans\", sans-serif; }");
+    if let Some(display) = gtk::gdk::Display::default() {
+        gtk::style_context_add_provider_for_display(&display, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+    }
     let cfg = Config::load().unwrap_or_else(|e| {
         eprintln!("niriscreen-settings: {e:#}");
         Config::default()
