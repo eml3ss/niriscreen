@@ -97,10 +97,16 @@ once), and the capture is stitched from every monitor it touches at full resolut
 different scales the largest one wins and the other pieces are resampled; areas no monitor
 covers (monitors of different heights) are transparent.
 
-## Editing toolbar
+## Drawing toolbar
 
-After a region is chosen (drag, window click, or Enter / F for the whole monitor) the overlay
-switches to edit mode with a draggable, translucent, accent-tinted toolbar under the selection:
+The region-selection screen opens with a draggable, translucent, accent-tinted toolbar at the
+top of the focused monitor. Its first tool, **Select** (S), is active: drag a region (or click a
+window, or press Enter / F for the whole monitor) and it is captured right away, with
+everything drawn inside it, and the workflow's tasks run (by default: save, copy to the
+clipboard, notify).
+
+To draw first, pick a tool, draw anywhere on the frozen screen, then go back to Select (S, or
+click the active tool again) and select the region:
 
 | Tool | Key | Wheel changes |
 |---|---|---|
@@ -110,17 +116,13 @@ switches to edit mode with a draggable, translucent, accent-tinted toolbar under
 | Step numbers (1, 2, 3…) | N | circle size |
 | Blur, Pixelate | B, X | strength / block size |
 
-Then: seven colours (the first is the theme accent), undo / redo (Ctrl+Z, Ctrl+Y or
-Ctrl+Shift+Z), copy to clipboard (Ctrl+C), done (Enter: runs the workflow's tasks) and close
-(Esc). Drag the grip on the left to move the toolbar, the selection's corners or edges to
-resize it, and the selection itself (no tool active) to move it. Right click cancels the shape
-being drawn, or goes back to selecting. Tool keys match physical keys, so they work in any
-layout.
+Also on the toolbar: seven colours (the first is the theme accent), undo / redo (Ctrl+Z,
+Ctrl+Y or Ctrl+Shift+Z) and close (Esc). Drag the grip on the left to move it. Right click
+drops the shape being drawn. Tool keys match physical keys, so they work in any layout.
 
 Annotations are vector data in global coordinates: they work on a selection spanning
 monitors and are burnt into the capture at full resolution. Blur and pixelate read the original
-screenshot. `capture.editor = false` (or the switch in the settings) brings back the instant
-capture on release.
+screenshot. `capture.editor = false` (or the switch in the settings) hides the toolbar.
 
 ## Theme
 

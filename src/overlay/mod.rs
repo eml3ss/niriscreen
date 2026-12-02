@@ -33,7 +33,7 @@ use smithay_client_toolkit::{
     },
 };
 use std::collections::VecDeque;
-use tiny_skia::{Pixmap, PixmapMut};
+use tiny_skia::PixmapMut;
 use wayland_client::{
     Connection, QueueHandle,
     globals::registry_queue_init,
@@ -52,10 +52,9 @@ use crate::text::Text;
 
 #[derive(Debug)]
 pub enum Selection {
-    /// Rectangle in the global logical layout (may span several outputs), with the
-    /// annotations drawn in edit mode (same coordinates). `copy_only`: the toolbar's copy
-    /// button, which puts the image on the clipboard instead of running the workflow.
-    Area { rect: Rect, annotations: Vec<Annotation>, copy_only: bool },
+    /// Rectangle in the global logical layout (may span several outputs), with whatever
+    /// was drawn with the toolbar (same coordinates).
+    Area { rect: Rect, annotations: Vec<Annotation> },
     /// Colour picked with `C`, as #rrggbb.
     Color(String),
     Cancelled,
@@ -162,15 +161,16 @@ struct App {
     drag: Option<(f64, f64)>,
     result: Option<Selection>,
 
-    /// Open the editing toolbar after a region is chosen.
-    use_editor: bool,
+    /// The drawing toolbar (None when turned off in the config).
     editor: Option<Editor>,
     mods: Modifiers,
     fx: FxCache,
     cursor_icon: Option<CursorIcon>,
 }
 
-pub fn select(shot: Arc<Screenshot>, windows: Vec<Window>, theme_path: &Path, use_editor: bool) -> Result<Selection> {
+/// Shows the overlay. `toolbar_on`: the output (by name) whose top the drawing toolbar
+/// starts on; None hides the toolbar.
+pub fn select(shot: Arc<Screenshot>, windows: Vec<Window>, theme_path: &Path, toolbar_on: Option<Option<String>>) -> Result<Selection> {
     let theme = Theme::load(theme_path).unwrap_or_else(|e| {
         eprintln!("niriscreen: {e:#}; using the default theme");
         Theme::default()
@@ -215,7 +215,6 @@ pub fn select(shot: Arc<Screenshot>, windows: Vec<Window>, theme_path: &Path, us
         cursor: None,
         drag: None,
         result: None,
-        use_editor,
         editor: None,
         mods: Modifiers::default(),
         fx: FxCache::default(),
@@ -252,6 +251,12 @@ pub fn select(shot: Arc<Screenshot>, windows: Vec<Window>, theme_path: &Path, us
     }
     if app.surfaces.is_empty() {
         return Err(anyhow!("no outputs to show the overlay on"));
+    }
+    if let Some(focused) = toolbar_on {
+        let home = focused
+            .and_then(|name| app.surfaces.iter().position(|s| s.output == name))
+            .unwrap_or(0);
+        app.editor = Some(Editor::new(app.output_rect(home)));
     }
 
     let mut event_loop: EventLoop<App> = EventLoop::try_new()?;
@@ -333,9 +338,9 @@ impl App {
 
     /// The output's rectangle in the global layout.
     fn output_rect(&self, idx: usize) -> Rect {
-        let s = &self.surfaces[idx];
-        let o = &self.shot.outputs[s.shot].logical;
-        Rect::new(o.x, o.y, s.width as f64, s.height as f64)
+        // The captured logical geometry: known before the surface is configured (the
+        // toolbar is placed then), and what the surface gets configured to anyway.
+        self.shot.outputs[self.surfaces[idx].shot].logical
     }
 
     fn to_global(&self, idx: usize, x: f64, y: f64) -> (f64, f64) {
@@ -356,8 +361,14 @@ impl App {
         })
     }
 
+    /// A drawing tool is active, or the pointer is on the toolbar: no selection
+    /// crosshair, magnifier or window highlight then.
+    fn tool_mode(&self) -> bool {
+        self.editor.as_ref().is_some_and(|e| e.tool.is_some() || e.hover.is_some() || e.drag.is_some())
+    }
+
     fn hover(&self, idx: usize) -> Option<&Window> {
-        if self.drag.is_some() || self.editor.is_some() {
+        if self.drag.is_some() || self.tool_mode() {
             return None;
         }
         let p = self.local_cursor(idx)?;
@@ -367,9 +378,6 @@ impl App {
 
     /// The drag selection in global coordinates, kept inside the captured outputs.
     fn selection_global(&self) -> Option<Rect> {
-        if let Some(e) = &self.editor {
-            return Some(e.sel);
-        }
         let r = Rect::from_points(self.drag?, self.cursor?);
         match self.shot.bounds() {
             Some(b) => r.intersect(&b),
@@ -420,8 +428,8 @@ impl App {
                 Backdrop::new(&self.shot.outputs[self.surfaces[idx].shot], w, h, &self.theme)
             }
         };
-        // Edit mode hides the crosshair and magnifier.
-        let cursor = if self.editor.is_some() { None } else { self.local_cursor(idx) };
+        // Drawing tools and the toolbar hide the selection crosshair and magnifier.
+        let cursor = if self.tool_mode() { None } else { self.local_cursor(idx) };
         let selection = self.selection(idx);
         let label_area = self.label_area(idx);
         let edit = self.edit_view(idx);
@@ -494,9 +502,7 @@ impl App {
             render::paint_region(&scene, &items, &mut Target { pm, ox: 0, oy: 0 });
         } else {
             for r in &region {
-                let mut part = Pixmap::new(r.w as u32, r.h as u32).expect("region size");
-                render::paint_region(&scene, &items, &mut Target { pm: part.as_mut(), ox: r.x, oy: r.y });
-                render::blit(&part, canvas, w, *r);
+                render::repaint(&scene, &items, *r, canvas, w, h);
             }
         }
 
@@ -518,30 +524,28 @@ impl App {
         }
     }
 
-    pub(crate) fn output_rects(&self) -> Vec<Rect> {
-        (0..self.surfaces.len()).map(|i| self.output_rect(i)).collect()
-    }
-
     /// Edit mode as seen by output `idx` (its coordinates).
     fn edit_view(&self, idx: usize) -> Option<EditView> {
         let e = self.editor.as_ref()?;
         let o = self.output_rect(idx);
         let (dx, dy) = (-o.x, -o.y);
-        let tb = e.toolbar(&self.output_rects()).translated(dx, dy);
+        let tb = e.toolbar().translated(dx, dy);
         let mut swatches = vec![self.theme.accent];
         swatches.extend(PALETTE);
         let mut annotations: Vec<Annotation> = e.annotations.iter().map(|a| a.translated(dx, dy)).collect();
         annotations.extend(e.drawing.iter().map(|a| a.translated(dx, dy)));
         let typing = e.typing.as_ref().map(|a| a.translated(dx, dy));
         annotations.extend(typing.clone());
-        let size = e.size_label().map(|s| format!("{s}   ·   ")).unwrap_or_default();
-        let hint = format!(
-            "{size}{}",
-            tr!(
-                "Колесо — размер   ·   Enter — готово   ·   Ctrl+C — копировать   ·   Ctrl+Z — отменить   ·   ПКМ — заново   ·   Esc — выход",
-                "Wheel: size   ·   Enter: done   ·   Ctrl+C: copy   ·   Ctrl+Z: undo   ·   Right click: reselect   ·   Esc: quit"
+        // With a drawing tool: its size and keys. In selection mode the usual hints.
+        let hint = e.size_label().map(|size| {
+            format!(
+                "{size}   ·   {}",
+                tr!(
+                    "Колесо — размер   ·   S — выделить и снять   ·   Ctrl+Z — отменить   ·   ПКМ — отменить фигуру   ·   Esc — выход",
+                    "Wheel: size   ·   S: select and capture   ·   Ctrl+Z: undo   ·   Right click: drop shape   ·   Esc: quit"
+                )
             )
-        );
+        });
         Some(EditView {
             annotations,
             typing,
@@ -558,21 +562,10 @@ impl App {
         })
     }
 
-    /// A region was chosen: open the editor, or finish right away.
+    /// A region was chosen: capture it, with everything drawn on it.
     fn choose(&mut self, rect: Rect) {
-        if self.use_editor {
-            self.editor = Some(Editor::new(rect));
-        } else {
-            self.result = Some(Selection::Area { rect, annotations: Vec::new(), copy_only: false });
-        }
-    }
-
-    /// Leaves edit mode with the result.
-    fn finish_edit(&mut self, copy_only: bool) {
-        if let Some(e) = self.editor.take() {
-            let (rect, annotations) = e.finish();
-            self.result = Some(Selection::Area { rect, annotations, copy_only });
-        }
+        let annotations = self.editor.as_mut().map(Editor::take_annotations).unwrap_or_default();
+        self.result = Some(Selection::Area { rect, annotations });
     }
 
     /// A click without dragging: the window under it, or the whole output.

@@ -152,10 +152,10 @@ fn saving(ctx: &CtxRef) -> adw::PreferencesGroup {
 
     group.add(&switch(
         ctx,
-        tr!("Панель редактирования после выделения", "Editing toolbar after selecting"),
+        tr!("Панель инструментов на экране выделения", "Toolbar on the selection screen"),
         tr!(
-            "Размытие, пикселизация, текст, стрелки. Без неё снимок делается сразу",
-            "Blur, pixelate, text, arrows. Without it the capture happens at once"
+            "Стрелки, текст, размытие, пикселизация прямо на экране; выделение области делает снимок",
+            "Arrows, text, blur, pixelate right on the screen; selecting a region captures it"
         ),
         ctx.cfg.borrow().capture.editor,
         |cfg, v| cfg.capture.editor = v,

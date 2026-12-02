@@ -20,7 +20,7 @@ use wayland_client::{
     protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface},
 };
 
-use super::editor::{Drag, Hit};
+use super::editor::{Drag, Hit, SELECT_KEY};
 use super::{App, BTN_LEFT, BTN_RIGHT, CLICK_SLOP, Selection};
 use crate::annotate::Tool;
 
@@ -35,8 +35,8 @@ impl PointerHandler for App {
             if let PointerEventKind::Enter { .. } = ev.kind {
                 self.cursor_icon = None; // the cursor image is per surface: set it again
             }
-            if self.editor.is_some() {
-                self.edit_pointer(&ev.kind, g);
+            // The toolbar and drawing tools get the event first; otherwise it selects.
+            if self.toolbar_pointer(&ev.kind, g) {
                 continue;
             }
             match ev.kind {
@@ -80,33 +80,34 @@ impl PointerHandler for App {
 }
 
 impl App {
-    /// Pointer input in edit mode (global coordinates).
-    fn edit_pointer(&mut self, kind: &PointerEventKind, g: (f64, f64)) {
-        let outputs = self.output_rects();
+    /// Toolbar clicks and drags, and drawing with a tool. Returns true when the event was
+    /// used here; false leaves it to region selection.
+    fn toolbar_pointer(&mut self, kind: &PointerEventKind, g: (f64, f64)) -> bool {
         let accent = self.theme.accent;
-        let radius = (self.theme.handle_size as f64).max(6.0) + 3.0;
-        let Some(e) = self.editor.as_mut() else { return };
-        let tb = e.toolbar(&outputs);
+        let selecting = self.drag.is_some();
+        let Some(e) = self.editor.as_mut() else { return false };
+        let tb = e.toolbar();
         match kind {
             PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
                 self.cursor = Some(g);
                 match e.drag {
                     Some(Drag::Toolbar { grab }) => e.move_toolbar(grab, g),
-                    Some(Drag::Resize { handle, orig }) => e.resize(handle, orig, g),
-                    Some(Drag::Move { grab, orig }) => e.move_sel(grab, orig, g),
                     Some(Drag::Draw) => e.draw_to(g),
-                    None => e.hover = e.hit(&tb, g),
+                    // While dragging out a region the toolbar does not react.
+                    None => e.hover = if selecting { None } else { e.hit(&tb, g) },
                 }
+                false // selection still tracks the cursor
             }
-            PointerEventKind::Leave { .. } => e.hover = None,
+            PointerEventKind::Leave { .. } => {
+                e.hover = None;
+                false
+            }
             PointerEventKind::Press { button: BTN_LEFT, .. } => {
                 if let Some(hit) = e.hit(&tb, g) {
                     match hit {
                         Hit::Grip => e.start_toolbar_drag(&tb, g),
-                        Hit::Tool(t) => {
-                            e.commit_text();
-                            e.tool = if e.tool == Some(t) { None } else { Some(t) };
-                        }
+                        Hit::Select => e.pick(None),
+                        Hit::Tool(t) => e.pick(Some(t)),
                         Hit::Swatch(i) => {
                             e.swatch = i;
                             let c = e.color(accent);
@@ -116,82 +117,55 @@ impl App {
                         }
                         Hit::Undo => e.undo(),
                         Hit::Redo => e.redo(),
-                        Hit::Copy => self.finish_edit(true),
-                        Hit::Done => self.finish_edit(false),
                         Hit::Close => self.result = Some(Selection::Cancelled),
                     }
-                } else if let Some(handle) = e.handle_at(g, radius) {
-                    e.commit_text();
-                    e.drag = Some(Drag::Resize { handle, orig: e.sel });
+                    true
                 } else if e.tool.is_some() {
                     e.begin(g, accent);
-                } else if e.sel.contains(g) {
-                    e.drag = Some(Drag::Move { grab: g, orig: e.sel });
+                    true
+                } else {
+                    false
                 }
             }
-            PointerEventKind::Release { button: BTN_LEFT, .. } => {
-                if let Some(Drag::Draw) = e.drag {
+            PointerEventKind::Release { button: BTN_LEFT, .. } => match e.drag.take() {
+                Some(Drag::Draw) => {
                     e.end_draw();
+                    true
                 }
-                e.drag = None;
-            }
-            // Right click: cancel the shape being drawn, otherwise select again.
+                Some(Drag::Toolbar { .. }) => true,
+                None => false,
+            },
+            // Right click while drawing drops the shape; otherwise it is selection's.
             PointerEventKind::Press { button: BTN_RIGHT, .. } => {
                 if e.drawing.take().is_some() {
                     e.drag = None;
+                    true
                 } else {
-                    self.editor = None;
-                    self.drag = None;
+                    false
                 }
             }
-            PointerEventKind::Axis { vertical, .. } => {
+            PointerEventKind::Axis { vertical, .. } if e.tool.is_some() => {
                 let steps = if vertical.discrete != 0 { vertical.discrete as f64 } else { vertical.absolute.signum() };
                 if steps != 0.0 {
                     e.adjust_size(-steps); // wheel up: bigger
                 }
+                true
             }
-            _ => {}
+            _ => false,
         }
     }
 
     /// Cursor image for what a click would do.
     fn update_cursor_icon(&mut self, conn: &Connection) {
-        let icon = match (&self.editor, self.cursor) {
-            (Some(e), Some(g)) => {
-                let radius = (self.theme.handle_size as f64).max(6.0) + 3.0;
-                let handle_icon = |h: usize| {
-                    [
-                        CursorIcon::NwResize,
-                        CursorIcon::NResize,
-                        CursorIcon::NeResize,
-                        CursorIcon::EResize,
-                        CursorIcon::SeResize,
-                        CursorIcon::SResize,
-                        CursorIcon::SwResize,
-                        CursorIcon::WResize,
-                    ][h]
-                };
-                match e.drag {
-                    Some(Drag::Toolbar { .. }) => CursorIcon::Grabbing,
-                    Some(Drag::Resize { handle, .. }) => handle_icon(handle),
-                    Some(Drag::Move { .. }) => CursorIcon::Move,
-                    Some(Drag::Draw) => CursorIcon::Crosshair,
-                    None => match e.hover {
-                        Some(Hit::Grip) => CursorIcon::Grab,
-                        Some(_) => CursorIcon::Pointer,
-                        None => match e.handle_at(g, radius) {
-                            Some(h) => handle_icon(h),
-                            None => match e.tool {
-                                Some(Tool::Text) => CursorIcon::Text,
-                                Some(_) => CursorIcon::Crosshair,
-                                None if e.sel.contains(g) => CursorIcon::Move,
-                                None => CursorIcon::Default,
-                            },
-                        },
-                    },
-                }
-            }
-            _ => CursorIcon::Crosshair,
+        let icon = match &self.editor {
+            Some(e) => match (e.drag, e.hover, e.tool) {
+                (Some(Drag::Toolbar { .. }), _, _) => CursorIcon::Grabbing,
+                (_, Some(Hit::Grip), _) => CursorIcon::Grab,
+                (_, Some(_), _) => CursorIcon::Pointer,
+                (_, None, Some(Tool::Text)) => CursorIcon::Text,
+                _ => CursorIcon::Crosshair,
+            },
+            None => CursorIcon::Crosshair,
         };
         if self.cursor_icon != Some(icon) {
             if let Some(p) = &self.pointer {
@@ -202,11 +176,11 @@ impl App {
         }
     }
 
-    /// Keyboard input in edit mode.
-    fn edit_key(&mut self, ev: &KeyEvent, letter: Option<char>) {
+    /// Toolbar keys: text typing, undo/redo, tool letters. Returns true when used.
+    fn toolbar_key(&mut self, ev: &KeyEvent, letter: Option<char>) -> bool {
         let ctrl = self.mods.ctrl;
         let shift = self.mods.shift;
-        let Some(e) = self.editor.as_mut() else { return };
+        let Some(e) = self.editor.as_mut() else { return false };
         if e.typing.is_some() {
             match ev.keysym {
                 Keysym::Escape => e.typing = None,
@@ -218,30 +192,27 @@ impl App {
                     }
                 }
             }
-            return;
+            return true;
         }
-        match (ev.keysym, letter) {
-            (Keysym::Escape, _) => self.result = Some(Selection::Cancelled),
-            (Keysym::Return | Keysym::KP_Enter, _) => self.finish_edit(false),
-            (_, Some('z')) if ctrl && shift => e.redo(),
-            (_, Some('z')) if ctrl => e.undo(),
-            (_, Some('y')) if ctrl => e.redo(),
-            (_, Some('c')) if ctrl => self.finish_edit(true),
-            (_, Some(l)) if !ctrl => {
-                if let Some(t) = Tool::ALL.iter().copied().find(|t| t.key() == l) {
-                    e.tool = if e.tool == Some(t) { None } else { Some(t) };
-                }
-            }
-            _ => {}
+        match letter {
+            Some('z') if ctrl && shift => e.redo(),
+            Some('z') if ctrl => e.undo(),
+            Some('y') if ctrl => e.redo(),
+            Some(SELECT_KEY) if !ctrl => e.pick(None),
+            Some(l) if !ctrl => match Tool::ALL.iter().copied().find(|t| t.key() == l) {
+                Some(t) => e.pick(Some(t)),
+                None => return false,
+            },
+            _ => return false,
         }
+        true
     }
 }
 
 impl KeyboardHandler for App {
     fn press_key(&mut self, conn: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, ev: KeyEvent) {
         let letter = latin_letter(&ev);
-        if self.editor.is_some() {
-            self.edit_key(&ev, letter);
+        if self.toolbar_key(&ev, letter) {
             self.update_cursor_icon(conn);
             self.redraw_all();
             return;
@@ -252,8 +223,6 @@ impl KeyboardHandler for App {
             (Keysym::Return | Keysym::KP_Enter, _) | (_, Some('f')) => {
                 let rect = self.output_rect(cursor_out);
                 self.choose(rect);
-                self.update_cursor_icon(conn);
-                self.redraw_all();
             }
             (_, Some('c')) => {
                 if let Some((x, y)) = self.local_cursor(cursor_out) {

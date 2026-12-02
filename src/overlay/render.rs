@@ -167,7 +167,8 @@ pub struct EditView {
     /// The text annotation being typed, for the caret.
     pub typing: Option<Annotation>,
     pub toolbar: ToolbarView,
-    pub hint: String,
+    /// Hint line for drawing tools; None keeps the selection hints.
+    pub hint: Option<String>,
 }
 
 /// Everything the toolbar's pixels depend on.
@@ -232,21 +233,9 @@ pub fn items(s: &Scene) -> Vec<Item> {
             let (w, asc, desc) = s.text.measure(text, a.size);
             out.push(Item::Caret { x: (at.0 as f32 + w + 1.0).round(), y: at.1 as f32, h: asc + desc, color: a.color });
         }
-        out.push(Item::Toolbar(edit.toolbar.clone()));
-        if let Some(hit) = edit.toolbar.hover {
-            if let Some((_, r)) = edit.toolbar.tb.buttons.iter().find(|(h, _)| *h == hit) {
-                let text = hit.tooltip();
-                let (_, ph) = pill_size(s, &text);
-                let tb = edit.toolbar.tb.rect;
-                let mut y = tb.y as f32 - ph - 6.0;
-                if y < 0.0 {
-                    y = (tb.y + tb.h) as f32 + 6.0;
-                }
-                let t = s.theme;
-                out.push(Item::Label { text, x: r.x as f32, y, bg: t.surface, fg: t.on_surface });
-            }
-        }
-    } else if let Some((cx, cy)) = s.cursor {
+    }
+
+    if let Some((cx, cy)) = s.cursor {
         if s.selection.is_none() {
             out.push(Item::HLine(cy.floor() as f32));
             out.push(Item::VLine(cx.floor() as f32));
@@ -256,11 +245,28 @@ pub fn items(s: &Scene) -> Vec<Item> {
         }
     }
 
+    if let Some(edit) = &s.edit {
+        out.push(Item::Toolbar(edit.toolbar.clone()));
+        if let Some(hit) = edit.toolbar.hover {
+            if let Some((_, r)) = edit.toolbar.tb.buttons.iter().find(|(h, _)| *h == hit) {
+                let text = hit.tooltip();
+                let (_, ph) = pill_size(s, &text);
+                let tb = edit.toolbar.tb.rect;
+                // Below the toolbar (it starts at the top of the screen), above if no room.
+                let mut y = (tb.y + tb.h) as f32 + 6.0;
+                if y + ph > h as f32 {
+                    y = tb.y as f32 - ph - 6.0;
+                }
+                out.push(Item::Label { text, x: r.x as f32, y, bg: t.surface, fg: t.on_surface });
+            }
+        }
+    }
+
     if t.hints {
         let owned;
-        let text = match &s.edit {
-            Some(e) => {
-                owned = e.hint.clone();
+        let text = match s.edit.as_ref().and_then(|e| e.hint.clone()) {
+            Some(h) => {
+                owned = h;
                 owned.as_str()
             }
             None => hints(),
@@ -391,12 +397,21 @@ fn copy_rect(src: &Pixmap, tg: &mut Target, area: IRect) {
     }
 }
 
-/// Copies a region-sized pixmap into a surface-sized BGRA buffer at `r`.
-pub fn blit(part: &Pixmap, dst: &mut [u8], dst_width: u32, r: IRect) {
+/// Extra pixels painted around each damaged rect and then discarded: tiny-skia
+/// anti-aliases shapes cut by the pixmap edge slightly differently right at that edge.
+const MARGIN: i32 = 8;
+
+/// Repaints `r` of a `w`×`h` surface into `dst` (a surface-sized BGRA buffer).
+pub fn repaint(s: &Scene, items: &[Item], r: IRect, dst: &mut [u8], w: u32, h: u32) {
+    let big = IRect::new(r.x - MARGIN, r.y - MARGIN, r.w + 2 * MARGIN, r.h + 2 * MARGIN).clip(w, h);
+    let Some(mut part) = Pixmap::new(big.w as u32, big.h as u32) else { return };
+    paint_region(s, items, &mut Target { pm: part.as_mut(), ox: big.x, oy: big.y });
     let n = r.w as usize * 4;
     for row in 0..r.h as usize {
-        let d0 = ((r.y as usize + row) * dst_width as usize + r.x as usize) * 4;
-        dst[d0..d0 + n].copy_from_slice(&part.data()[row * n..row * n + n]);
+        let sy = (r.y - big.y) as usize + row;
+        let s0 = (sy * big.w as usize + (r.x - big.x) as usize) * 4;
+        let d0 = ((r.y as usize + row) * w as usize + r.x as usize) * 4;
+        dst[d0..d0 + n].copy_from_slice(&part.data()[s0..s0 + n]);
     }
 }
 
@@ -474,7 +489,11 @@ fn toolbar(s: &Scene, tg: &mut Target, v: &ToolbarView) {
                 tg.stroke_path(dot, &paint(ink.with_alpha(0.45)), &Stroke { width: 1.0, ..Default::default() });
             }
             _ => {
-                let active = matches!(hit, Hit::Tool(tool) if v.tool == Some(*tool));
+                let active = match hit {
+                    Hit::Tool(tool) => v.tool == Some(*tool),
+                    Hit::Select => v.tool.is_none(),
+                    _ => false,
+                };
                 let disabled = (*hit == Hit::Undo && !v.can_undo) || (*hit == Hit::Redo && !v.can_redo);
                 let bg = rounded(bx, by, bw, bh, 8.0);
                 if active {
@@ -486,8 +505,6 @@ fn toolbar(s: &Scene, tg: &mut Target, v: &ToolbarView) {
                     t.on_accent
                 } else if disabled {
                     ink.with_alpha(0.3)
-                } else if *hit == Hit::Done {
-                    t.accent
                 } else {
                     ink
                 };
@@ -567,11 +584,15 @@ fn icon(tg: &mut Target, hit: Hit, cx: f32, cy: f32, c: Color) {
             tg.stroke_path(pb.finish(), &p, &line);
             tg.stroke_path(seg(&[(-2.5 * m, -8.0), (-6.5 * m, -4.0), (-2.5 * m, 0.0)]), &p, &line);
         }
-        Hit::Copy => {
-            tg.stroke_path(rounded(cx - 7.0, cy - 7.0, 10.0, 11.0, 2.0), &p, &line);
-            tg.stroke_path(rounded(cx - 3.0, cy - 3.0, 10.0, 11.0, 2.0), &p, &line);
+        Hit::Select => {
+            // Selection-corner brackets, like the frame and the app icon.
+            for (sx, sy) in [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                tg.stroke_path(seg(&[(8.0 * sx, 3.0 * sy), (8.0 * sx, 8.0 * sy), (3.0 * sx, 8.0 * sy)]), &p, &line);
+            }
+            let mut dot = PathBuilder::new();
+            dot.push_circle(cx, cy, 1.6);
+            tg.fill_path(dot.finish(), &p);
         }
-        Hit::Done => tg.stroke_path(seg(&[(-7.0, 0.0), (-2.0, 5.0), (7.0, -6.0)]), &p, &Stroke { width: 2.4, ..line }),
         Hit::Close => {
             tg.stroke_path(seg(&[(-6.0, -6.0), (6.0, 6.0)]), &p, &line);
             tg.stroke_path(seg(&[(6.0, -6.0), (-6.0, 6.0)]), &p, &line);
@@ -834,9 +855,7 @@ mod tests {
             let cur = items(s);
             let prev_b: Vec<IRect> = prev.iter().map(|i| bounds(s, i)).collect();
             for r in normalize(&damage(s, &prev, &prev_b, &cur), 1920, 1080) {
-                let mut part = Pixmap::new(r.w as u32, r.h as u32).unwrap();
-                paint_region(s, &cur, &mut Target { pm: part.as_mut(), ox: r.x, oy: r.y });
-                blit(&part, pm.data_mut(), 1920, r);
+                repaint(s, &cur, r, pm.data_mut(), 1920, 1080);
             }
             let reference = full(s, &cur);
             if pm.data() != reference.data() {
@@ -898,107 +917,117 @@ mod tests {
         assert_ne!(px(100, 300), bright(100, 300), "outside the selection stays dimmed");
     }
 
-    /// Edit mode: toolbar hover, shapes being drawn, blur growing, text being typed. Every
-    /// partial repaint must equal a full one.
+    /// Toolbar session: hover, shapes being drawn, blur growing, text being typed, then
+    /// back to selection (crosshair and magnifier over the drawings) and dragging a region.
+    /// Every partial repaint must equal a full one.
     #[test]
-    fn edit_mode_partial_repaint_matches_full() {
-        use crate::overlay::editor::{Editor, Hit};
+    fn toolbar_partial_repaint_matches_full() {
+        use crate::overlay::editor::{Editor, Hit, PALETTE};
         let shot = shot();
         let theme = Theme::default();
         let text = Text::load("sans-serif").unwrap();
         let backdrop = Backdrop::new(&shot, 1920, 1080, &theme);
         let fx = FxCache::default();
-        let outputs = [Rect::new(0.0, 0.0, 1920.0, 1080.0)];
-        let mut ed = Editor::new(Rect::new(300.0, 200.0, 800.0, 500.0));
-        let view = |ed: &Editor| {
+        struct St {
+            ed: Editor,
+            cursor: Option<(f64, f64)>,
+            sel: Option<Rect>,
+        }
+        let mut st = St { ed: Editor::new(Rect::new(0.0, 0.0, 1920.0, 1080.0)), cursor: Some((900.0, 500.0)), sel: None };
+        let scene = |st: &St| {
+            let ed = &st.ed;
             let mut annotations = ed.annotations.clone();
             annotations.extend(ed.drawing.clone());
             annotations.extend(ed.typing.clone());
-            EditView {
-                annotations,
-                typing: ed.typing.clone(),
-                toolbar: ToolbarView {
-                    tb: ed.toolbar(&outputs),
-                    hover: ed.hover,
-                    tool: ed.tool,
-                    swatch: ed.swatch,
-                    swatches: std::iter::once(theme.accent).chain(crate::overlay::editor::PALETTE).collect(),
-                    can_undo: ed.can_undo(),
-                    can_redo: ed.can_redo(),
-                },
-                hint: ed.size_label().unwrap_or_default(),
+            let tool_mode = ed.tool.is_some() || ed.hover.is_some();
+            Scene {
+                theme: &theme,
+                text: &text,
+                backdrop: &backdrop,
+                shot: &shot,
+                cursor: if tool_mode { None } else { st.cursor },
+                selection: st.sel,
+                hover: None,
+                label_area: Rect::new(0.0, 0.0, 1920.0, 1080.0),
+                magnifier: true,
+                edit: Some(EditView {
+                    annotations,
+                    typing: ed.typing.clone(),
+                    toolbar: ToolbarView {
+                        tb: ed.toolbar(),
+                        hover: ed.hover,
+                        tool: ed.tool,
+                        swatch: ed.swatch,
+                        swatches: std::iter::once(theme.accent).chain(PALETTE).collect(),
+                        can_undo: ed.can_undo(),
+                        can_redo: ed.can_redo(),
+                    },
+                    hint: ed.size_label(),
+                }),
+                fx: &fx,
             }
         };
-        let scene = |ed: &Editor| Scene {
-            theme: &theme,
-            text: &text,
-            backdrop: &backdrop,
-            shot: &shot,
-            cursor: None,
-            selection: Some(ed.sel),
-            hover: None,
-            label_area: Rect::new(0.0, 0.0, 1920.0, 1080.0),
-            magnifier: false,
-            edit: Some(view(ed)),
-            fx: &fx,
-        };
         let accent = theme.accent;
-        let mut steps: Vec<Box<dyn Fn(&mut Editor)>> = vec![
-            Box::new(|e| e.hover = Some(Hit::Tool(Tool::Arrow))),
-            Box::new(|e| e.hover = Some(Hit::Done)),
-            Box::new(move |e| e.begin((400.0, 300.0), accent)),
-            Box::new(|e| e.draw_to((520.5, 377.25))),
-            Box::new(|e| e.draw_to((610.0, 420.0))),
-            Box::new(|e| e.end_draw()),
-            Box::new(|e| e.tool = Some(Tool::Blur)),
-            Box::new(move |e| e.begin((700.0, 250.0), accent)),
-            Box::new(|e| e.draw_to((820.0, 330.0))),
-            Box::new(|e| e.draw_to((760.0, 300.0))),
-            Box::new(|e| e.end_draw()),
-            Box::new(|e| e.tool = Some(Tool::Text)),
-            Box::new(move |e| e.begin((450.0, 500.0), accent)),
-            Box::new(|e| e.type_char("Привет")),
-            Box::new(|e| e.type_char(", мир")),
-            Box::new(|e| e.backspace()),
-            Box::new(|e| e.commit_text()),
-            Box::new(|e| e.tool = Some(Tool::Step)),
-            Box::new(move |e| e.begin((1000.0, 600.0), accent)),
-            Box::new(|e| e.undo()),
-            Box::new(|e| e.resize(4, e.sel, (1150.0, 760.0))),
+        let steps: Vec<Box<dyn Fn(&mut St)>> = vec![
+            Box::new(|s| s.cursor = Some((910.5, 507.25))),
+            Box::new(|s| s.ed.hover = Some(Hit::Tool(Tool::Arrow))),
+            Box::new(|s| s.ed.hover = Some(Hit::Select)),
+            Box::new(|s| {
+                s.ed.hover = None;
+                s.ed.pick(Some(Tool::Arrow));
+            }),
+            Box::new(move |s| s.ed.begin((400.0, 300.0), accent)),
+            Box::new(|s| s.ed.draw_to((520.5, 377.25))),
+            Box::new(|s| s.ed.draw_to((610.0, 420.0))),
+            Box::new(|s| s.ed.end_draw()),
+            Box::new(|s| s.ed.pick(Some(Tool::Blur))),
+            Box::new(move |s| s.ed.begin((700.0, 250.0), accent)),
+            Box::new(|s| s.ed.draw_to((820.0, 330.0))),
+            Box::new(|s| s.ed.draw_to((760.0, 300.0))),
+            Box::new(|s| s.ed.end_draw()),
+            Box::new(|s| s.ed.pick(Some(Tool::Text))),
+            Box::new(move |s| s.ed.begin((450.0, 500.0), accent)),
+            Box::new(|s| s.ed.type_char("Привет")),
+            Box::new(|s| s.ed.type_char(", мир")),
+            Box::new(|s| s.ed.backspace()),
+            Box::new(|s| s.ed.pick(Some(Tool::Step))),
+            Box::new(move |s| s.ed.begin((1000.0, 600.0), accent)),
+            Box::new(|s| s.ed.undo()),
+            Box::new(|s| s.ed.pick(None)), // back to selection: crosshair + magnifier
+            Box::new(|s| s.cursor = Some((705.0, 280.0))), // magnifier over the blur
+            Box::new(|s| s.sel = Some(Rect::from_points((350.0, 250.0), (705.0, 280.0)))),
+            Box::new(|s| {
+                s.cursor = Some((900.0, 650.0));
+                s.sel = Some(Rect::from_points((350.0, 250.0), (900.0, 650.0)));
+            }),
         ];
-        let first = items(&scene(&ed));
-        let mut pm = full(&scene(&ed), &first);
+        let first = items(&scene(&st));
+        let mut pm = full(&scene(&st), &first);
         let mut prev = first;
-        for (i, step) in steps.iter_mut().enumerate() {
-            step(&mut ed);
-            let s = scene(&ed);
+        for (i, step) in steps.iter().enumerate() {
+            step(&mut st);
+            let s = scene(&st);
             let cur = items(&s);
             let prev_b: Vec<IRect> = prev.iter().map(|it| bounds(&s, it)).collect();
             for r in normalize(&damage(&s, &prev, &prev_b, &cur), 1920, 1080) {
-                let mut part = Pixmap::new(r.w as u32, r.h as u32).unwrap();
-                paint_region(&s, &cur, &mut Target { pm: part.as_mut(), ox: r.x, oy: r.y });
-                blit(&part, pm.data_mut(), 1920, r);
+                repaint(&s, &cur, r, pm.data_mut(), 1920, 1080);
             }
             let reference = full(&s, &cur);
-            let diffs: Vec<(usize, usize)> = pm
+            let diffs: Vec<String> = pm
                 .data()
                 .chunks(4)
                 .zip(reference.data().chunks(4))
                 .enumerate()
                 .filter(|(_, (a, b))| a != b)
-                .map(|(k, _)| (k % 1920, k / 1920))
+                .map(|(k, (a, b))| format!("({},{}) got {a:?} want {b:?}", k % 1920, k / 1920))
                 .collect();
-            if !diffs.is_empty() {
-                let (x0, y0) = diffs.iter().fold((usize::MAX, usize::MAX), |a, d| (a.0.min(d.0), a.1.min(d.1)));
-                let (x1, y1) = diffs.iter().fold((0, 0), |a, d| (a.0.max(d.0), a.1.max(d.1)));
-                let tb = &view(&ed).toolbar.tb;
-                panic!(
-                    "step {i}: {} px differ in x {x0}..={x1}, y {y0}..={y1}; toolbar {:?}; damage {:?}",
-                    diffs.len(),
-                    tb.rect,
-                    normalize(&damage(&s, &prev, &prev_b, &cur), 1920, 1080)
-                );
-            }
+            assert!(
+                diffs.is_empty(),
+                "step {i}: {} pixels differ: {:?}\ndamage {:?}",
+                diffs.len(),
+                &diffs[..diffs.len().min(4)],
+                normalize(&damage(&s, &prev, &prev_b, &cur), 1920, 1080)
+            );
             prev = cur;
         }
     }
@@ -1041,9 +1070,7 @@ mod tests {
                     let t1 = Instant::now();
                     let pb: Vec<IRect> = p.iter().map(|i| bounds(&s, i)).collect();
                     for r in normalize(&damage(&s, p, &pb, &cur), 1920, 1080) {
-                        let mut part = Pixmap::new(r.w as u32, r.h as u32).unwrap();
-                        paint_region(&s, &cur, &mut Target { pm: part.as_mut(), ox: r.x, oy: r.y });
-                        blit(&part, &mut canvas, 1920, r);
+                        repaint(&s, &cur, r, &mut canvas, 1920, 1080);
                         px += r.area();
                     }
                     part_t += t1.elapsed().as_secs_f64();

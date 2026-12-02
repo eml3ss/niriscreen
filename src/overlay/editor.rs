@@ -1,8 +1,9 @@
-//! Edit mode: after a region is selected, a draggable toolbar offers ShareX-style tools.
+//! The drawing toolbar, shown as soon as the overlay opens (ShareX-style).
 //!
-//! Everything here is in global layout coordinates (like the selection), so annotations
-//! and the toolbar work across monitors. Rendering reads this state through
-//! [`Editor::toolbar`] and [`Editor::visible`]; input goes through the methods below.
+//! The first tool is region selection: dragging a region captures it right away, with
+//! everything drawn so far. The other tools draw on the frozen screen first. All
+//! coordinates are global (like the selection), so drawing and the toolbar work across
+//! monitors.
 
 use crate::annotate::{Annotation, Shape, Tool};
 use crate::geometry::Rect;
@@ -15,25 +16,27 @@ pub type P = (f64, f64);
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Hit {
     Grip,
+    /// Region selection (no drawing tool).
+    Select,
     Tool(Tool),
     Swatch(usize),
     Undo,
     Redo,
-    Copy,
-    Done,
     Close,
 }
+
+/// Shortcut of the selection tool.
+pub const SELECT_KEY: char = 's';
 
 impl Hit {
     pub fn tooltip(self) -> String {
         match self {
             Hit::Grip => tr!("Перетащить панель", "Drag the toolbar").into(),
+            Hit::Select => tr!("Выделение области  (S)", "Select a region  (S)").into(),
             Hit::Tool(t) => format!("{}  ({})", t.label(), t.key().to_ascii_uppercase()),
             Hit::Swatch(_) => tr!("Цвет", "Colour").into(),
             Hit::Undo => tr!("Отменить  (Ctrl+Z)", "Undo  (Ctrl+Z)").into(),
             Hit::Redo => tr!("Повторить  (Ctrl+Y)", "Redo  (Ctrl+Y)").into(),
-            Hit::Copy => tr!("Копировать в буфер  (Ctrl+C)", "Copy to clipboard  (Ctrl+C)").into(),
-            Hit::Done => tr!("Готово  (Enter)", "Done  (Enter)").into(),
             Hit::Close => tr!("Закрыть  (Esc)", "Close  (Esc)").into(),
         }
     }
@@ -82,27 +85,26 @@ fn layout(x: f64, y: f64) -> Toolbar {
     let mut seps = Vec::new();
     let top = y + PAD;
     let mut cx = x + PAD;
+    let sep = |cx: &mut f64, seps: &mut Vec<f64>| {
+        seps.push(*cx + SEP / 2.0 - GAP / 2.0);
+        *cx += SEP;
+    };
     buttons.push((Hit::Grip, Rect::new(cx, top, GRIP, BTN)));
     cx += GRIP + GAP;
+    buttons.push((Hit::Select, Rect::new(cx, top, BTN, BTN)));
+    cx += BTN + GAP;
+    sep(&mut cx, &mut seps);
     for t in Tool::ALL {
         buttons.push((Hit::Tool(t), Rect::new(cx, top, BTN, BTN)));
         cx += BTN + GAP;
     }
-    seps.push(cx + SEP / 2.0 - GAP / 2.0);
-    cx += SEP;
+    sep(&mut cx, &mut seps);
     for i in 0..=PALETTE.len() {
         buttons.push((Hit::Swatch(i), Rect::new(cx, top + (BTN - SWATCH) / 2.0, SWATCH, SWATCH)));
         cx += SWATCH + GAP;
     }
-    seps.push(cx + SEP / 2.0 - GAP / 2.0);
-    cx += SEP;
-    for h in [Hit::Undo, Hit::Redo] {
-        buttons.push((h, Rect::new(cx, top, BTN, BTN)));
-        cx += BTN + GAP;
-    }
-    seps.push(cx + SEP / 2.0 - GAP / 2.0);
-    cx += SEP;
-    for h in [Hit::Copy, Hit::Done, Hit::Close] {
+    sep(&mut cx, &mut seps);
+    for h in [Hit::Undo, Hit::Redo, Hit::Close] {
         buttons.push((h, Rect::new(cx, top, BTN, BTN)));
         cx += BTN + GAP;
     }
@@ -110,18 +112,15 @@ fn layout(x: f64, y: f64) -> Toolbar {
     Toolbar { rect: Rect::new(x, y, w, BTN + 2.0 * PAD), buttons, seps }
 }
 
-/// What a left-button drag is doing.
+/// What a left-button drag on the toolbar or with a drawing tool is doing.
 #[derive(Debug, Clone, Copy)]
 pub enum Drag {
     Toolbar { grab: P },
-    Resize { handle: usize, orig: Rect },
-    Move { grab: P, orig: Rect },
     Draw,
 }
 
 pub struct Editor {
-    pub sel: Rect,
-    /// None: move/resize mode.
+    /// None: region selection.
     pub tool: Option<Tool>,
     pub swatch: usize,
     sizes: [f32; Tool::ALL.len()],
@@ -129,7 +128,9 @@ pub struct Editor {
     redo: Vec<Annotation>,
     pub drawing: Option<Annotation>,
     pub typing: Option<Annotation>,
-    /// Top-left after the user dragged the toolbar; otherwise it follows the selection.
+    /// Output the toolbar starts on (top centre).
+    home: Rect,
+    /// Top-left after the user dragged the toolbar.
     toolbar_at: Option<P>,
     pub drag: Option<Drag>,
     pub hover: Option<Hit>,
@@ -137,16 +138,16 @@ pub struct Editor {
 }
 
 impl Editor {
-    pub fn new(sel: Rect) -> Editor {
+    pub fn new(home: Rect) -> Editor {
         Editor {
-            sel,
-            tool: Some(Tool::Rect),
+            tool: None,
             swatch: 1, // red: stands out on most screenshots
             sizes: Tool::ALL.map(Tool::default_size),
             annotations: Vec::new(),
             redo: Vec::new(),
             drawing: None,
             typing: None,
+            home,
             toolbar_at: None,
             drag: None,
             hover: None,
@@ -178,31 +179,20 @@ impl Editor {
         Some(trf!("{}: {}", "{}: {}", tool.label(), self.size(tool)))
     }
 
-    /// The toolbar under the selection (above it, or inside, when there is no room),
-    /// kept on the output that holds the selection's bottom edge.
-    pub fn toolbar(&self, outputs: &[Rect]) -> Toolbar {
-        let probe = layout(0.0, 0.0);
-        let (w, h) = (probe.rect.w, probe.rect.h);
+    /// Picks a tool (None: selection). Picking the active tool again goes back to selection.
+    pub fn pick(&mut self, tool: Option<Tool>) {
+        self.commit_text();
+        self.tool = if tool.is_some() && self.tool == tool { None } else { tool };
+    }
+
+    /// Top centre of the home output, or where the user dragged it.
+    pub fn toolbar(&self) -> Toolbar {
         if let Some((x, y)) = self.toolbar_at {
             return layout(x, y);
         }
-        let s = self.sel;
-        let anchor = (s.x + s.w / 2.0, s.y + s.h);
-        let out = outputs
-            .iter()
-            .copied()
-            .find(|o| o.contains(anchor) || o.contains((anchor.0, anchor.1 - 1.0)))
-            .or_else(|| outputs.first().copied())
-            .unwrap_or(Rect::new(0.0, 0.0, 1920.0, 1080.0));
-        let mut y = s.y + s.h + 12.0;
-        if y + h > out.y + out.h - 8.0 {
-            y = s.y - h - 12.0;
-            if y < out.y + 8.0 {
-                y = s.y + s.h - h - 12.0;
-            }
-        }
-        let x = (anchor.0 - w / 2.0).clamp(out.x + 8.0, (out.x + out.w - w - 8.0).max(out.x + 8.0));
-        layout(x.round(), y.round())
+        let w = layout(0.0, 0.0).rect.w;
+        let x = (self.home.x + (self.home.w - w) / 2.0).max(self.home.x + 8.0);
+        layout(x.round(), (self.home.y + 16.0).round())
     }
 
     pub fn hit(&self, tb: &Toolbar, p: P) -> Option<Hit> {
@@ -220,56 +210,6 @@ impl Editor {
         self.toolbar_at = Some(((p.0 - grab.0).round(), (p.1 - grab.1).round()));
     }
 
-    /// Selection handle under `p`: 0 top-left, then clockwise; 8 positions.
-    pub fn handle_at(&self, p: P, radius: f64) -> Option<usize> {
-        let s = self.sel;
-        let (x0, y0, x1, y1) = (s.x, s.y, s.x + s.w, s.y + s.h);
-        let (mx, my) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
-        let corners = [(x0, y0), (mx, y0), (x1, y0), (x1, my), (x1, y1), (mx, y1), (x0, y1), (x0, my)];
-        if let Some(i) = corners.iter().position(|c| (c.0 - p.0).abs() <= radius && (c.1 - p.1).abs() <= radius) {
-            return Some(i);
-        }
-        // Anywhere along an edge resizes too, so it works without the visible squares.
-        let near = |a: f64, b: f64| (a - b).abs() <= radius / 2.0;
-        let inside_x = p.0 > x0 && p.0 < x1;
-        let inside_y = p.1 > y0 && p.1 < y1;
-        if near(p.1, y0) && inside_x {
-            Some(1)
-        } else if near(p.0, x1) && inside_y {
-            Some(3)
-        } else if near(p.1, y1) && inside_x {
-            Some(5)
-        } else if near(p.0, x0) && inside_y {
-            Some(7)
-        } else {
-            None
-        }
-    }
-
-    pub fn resize(&mut self, handle: usize, orig: Rect, p: P) {
-        let (mut x0, mut y0, mut x1, mut y1) = (orig.x, orig.y, orig.x + orig.w, orig.y + orig.h);
-        if matches!(handle, 0 | 6 | 7) {
-            x0 = p.0;
-        }
-        if matches!(handle, 2..=4) {
-            x1 = p.0;
-        }
-        if matches!(handle, 0..=2) {
-            y0 = p.1;
-        }
-        if matches!(handle, 4..=6) {
-            y1 = p.1;
-        }
-        let r = Rect::from_points((x0, y0), (x1, y1));
-        if r.w >= 2.0 && r.h >= 2.0 {
-            self.sel = r;
-        }
-    }
-
-    pub fn move_sel(&mut self, grab: P, orig: Rect, p: P) {
-        self.sel = Rect::new(orig.x + p.0 - grab.0, orig.y + p.1 - grab.1, orig.w, orig.h);
-    }
-
     /// Starts an annotation with the current tool at `p` (steps and text are placed at once).
     pub fn begin(&mut self, p: P, accent: Color) {
         let Some(tool) = self.tool else { return };
@@ -284,8 +224,7 @@ impl Editor {
                 self.push(a);
             }
             Tool::Text => {
-                // Click puts the caret there; the text box's top-left is at the click,
-                // shifted up so the caret sits around the cursor.
+                // The caret sits around the click: the text box starts a bit above it.
                 let up = a.size as f64 * 0.6;
                 a.shape = Shape::Text { at: (p.0, p.1 - up), text: String::new() };
                 self.typing = Some(a);
@@ -363,10 +302,11 @@ impl Editor {
         }
     }
 
-    /// Final annotations (text being typed included).
-    pub fn finish(mut self) -> (Rect, Vec<Annotation>) {
+    /// Everything drawn, for the capture (text being typed included).
+    pub fn take_annotations(&mut self) -> Vec<Annotation> {
         self.commit_text();
-        (self.sel, self.annotations)
+        self.drawing = None;
+        std::mem::take(&mut self.annotations)
     }
 }
 
@@ -375,26 +315,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn toolbar_follows_selection_and_stays_on_screen() {
-        let outputs = [Rect::new(0.0, 0.0, 1920.0, 1080.0), Rect::new(1920.0, 0.0, 1920.0, 1080.0)];
-        let e = Editor::new(Rect::new(100.0, 100.0, 400.0, 300.0));
-        let tb = e.toolbar(&outputs);
-        assert!(tb.rect.y >= 400.0, "below the selection");
-        assert!(tb.rect.x >= 8.0);
-        // Selection at the bottom edge: toolbar goes above it.
-        let e = Editor::new(Rect::new(800.0, 900.0, 300.0, 170.0));
-        let tb = e.toolbar(&outputs);
-        assert!(tb.rect.y + tb.rect.h <= 900.0);
-        // Every button is inside the panel and hit-testable.
+    fn toolbar_starts_top_centre_and_is_hit_testable() {
+        let e = Editor::new(Rect::new(1920.0, 0.0, 1920.0, 1080.0));
+        let tb = e.toolbar();
+        assert!((tb.rect.x + tb.rect.w / 2.0 - 2880.0).abs() < 1.0, "centred on the home output");
+        assert_eq!(tb.rect.y, 16.0);
         for (h, r) in &tb.buttons {
             assert_eq!(e.hit(&tb, (r.x + r.w / 2.0, r.y + r.h / 2.0)), Some(*h));
         }
+        assert_eq!(tb.buttons[1].0, Hit::Select, "selection comes first after the grip");
+    }
+
+    #[test]
+    fn tools_toggle_back_to_selection() {
+        let mut e = Editor::new(Rect::new(0.0, 0.0, 1920.0, 1080.0));
+        assert_eq!(e.tool, None, "opens in selection mode");
+        e.pick(Some(Tool::Arrow));
+        assert_eq!(e.tool, Some(Tool::Arrow));
+        e.pick(Some(Tool::Arrow));
+        assert_eq!(e.tool, None, "same tool again: back to selection");
     }
 
     #[test]
     fn undo_redo_and_steps() {
         let mut e = Editor::new(Rect::new(0.0, 0.0, 500.0, 500.0));
-        e.tool = Some(Tool::Step);
+        e.pick(Some(Tool::Step));
         let accent = Color::rgb(1, 2, 3);
         e.begin((10.0, 10.0), accent);
         e.begin((20.0, 20.0), accent);
@@ -403,24 +348,14 @@ mod tests {
         e.begin((30.0, 30.0), accent);
         assert!(matches!(e.annotations[1].shape, Shape::Step { n: 2, .. }), "numbering continues after undo");
         assert!(!e.can_redo(), "a new annotation clears redo");
-        e.tool = Some(Tool::Rect);
+        e.pick(Some(Tool::Rect));
         e.begin((50.0, 50.0), accent);
         e.draw_to((51.0, 51.0));
         e.end_draw();
         assert_eq!(e.annotations.len(), 2, "a click without a drag draws nothing");
-    }
-
-    #[test]
-    fn resize_by_handles_and_edges() {
-        let mut e = Editor::new(Rect::new(100.0, 100.0, 200.0, 100.0));
-        assert_eq!(e.handle_at((100.0, 100.0), 8.0), Some(0));
-        assert_eq!(e.handle_at((300.0, 150.0), 8.0), Some(3));
-        assert_eq!(e.handle_at((200.0, 102.0), 8.0), Some(1), "edge, between handles");
-        assert_eq!(e.handle_at((200.0, 150.0), 8.0), None);
-        let orig = e.sel;
-        e.resize(4, orig, (400.0, 260.0));
-        assert_eq!(e.sel, Rect::new(100.0, 100.0, 300.0, 160.0));
-        e.resize(0, e.sel, (450.0, 300.0)); // dragged past the opposite corner: flips
-        assert!(e.sel.w > 0.0 && e.sel.h > 0.0);
+        e.pick(Some(Tool::Text));
+        e.begin((100.0, 100.0), accent);
+        e.type_char("hi");
+        assert_eq!(e.take_annotations().len(), 3, "text being typed is kept");
     }
 }
