@@ -421,7 +421,7 @@ impl FxCache {
 
 /// Blur radius in pixels for a blur `strength` (the tool size in pixels).
 fn blur_radius(strength: i32) -> usize {
-    (strength as usize / 2).max(1)
+    (strength as usize).max(1)
 }
 
 /// How far (in annotation units) blur reads around its rectangle. Burning annotations
@@ -430,8 +430,8 @@ pub fn context_margin(annotations: &[Annotation]) -> f64 {
     annotations
         .iter()
         .filter(|a| matches!(a.shape, Shape::Blur { .. }))
-        // Three box passes of radius size/2 reach 1.5 × size; a little extra for rounding.
-        .map(|a| (a.size as f64 * 1.5).ceil() + 2.0)
+        // Three box passes of radius `size` reach 3 × size; a little extra for rounding.
+        .map(|a| (a.size as f64 * 3.0).ceil() + 2.0)
         .fold(0.0, f64::max)
 }
 
