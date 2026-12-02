@@ -195,9 +195,11 @@ impl Scene<'_> {
 /// identical pixels, which is what damage tracking relies on.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Item {
-    /// Undimmed area with border and handles (drag selection).
+    /// Undimmed area under a selection or hovered window (below the drawings).
+    Reveal(Rect),
+    /// Selection border and handles (above the drawings).
     Selection(Rect),
-    /// Undimmed, tinted window under the cursor, with border.
+    /// Tint and border of the window under the cursor (above the drawings).
     Hover(Rect),
     /// Text pill at a fixed spot.
     Label { text: String, x: f32, y: f32, bg: Color, fg: Color, border: Option<Color>, size: f32 },
@@ -217,15 +219,12 @@ pub fn items(s: &Scene) -> Vec<Item> {
     let scale = s.shot.scale();
     let (w, h) = s.size();
 
-    if let Some(sel) = s.selection.filter(|r| r.w >= 1.0 && r.h >= 1.0) {
-        out.push(Item::Selection(sel));
-        let label = format!("{} × {}", (sel.w * scale).round(), (sel.h * scale).round());
-        out.push(tag(s, label, sel, s.label_area));
-    } else if let Some(win) = s.hover {
-        out.push(Item::Hover(win.rect));
-        let name = if win.title.is_empty() { win.app_id.as_str() } else { win.title.as_str() };
-        let label = format!("{}  ·  {} × {}", ellipsize(name, 48), (win.rect.w * scale).round(), (win.rect.h * scale).round());
-        out.push(tag(s, label, win.rect, Rect::new(0.0, 0.0, w as f64, h as f64)));
+    // Layers: undimmed area, drawings, then the frame and its size pill on top, so
+    // drawings never cover the selection's border.
+    let sel = s.selection.filter(|r| r.w >= 1.0 && r.h >= 1.0);
+    let hover = if sel.is_none() { s.hover } else { None };
+    if let Some(r) = sel.or(hover.map(|w| w.rect)) {
+        out.push(Item::Reveal(r));
     }
 
     if let Some(edit) = &s.edit {
@@ -239,6 +238,17 @@ pub fn items(s: &Scene) -> Vec<Item> {
         if let Some(r) = edit.outline {
             out.push(Item::Outline(r));
         }
+    }
+
+    if let Some(sel) = sel {
+        out.push(Item::Selection(sel));
+        let label = format!("{} × {}", (sel.w * scale).round(), (sel.h * scale).round());
+        out.push(tag(s, label, sel, s.label_area));
+    } else if let Some(win) = hover {
+        out.push(Item::Hover(win.rect));
+        let name = if win.title.is_empty() { win.app_id.as_str() } else { win.title.as_str() };
+        let label = format!("{}  ·  {} × {}", ellipsize(name, 48), (win.rect.w * scale).round(), (win.rect.h * scale).round());
+        out.push(tag(s, label, win.rect, Rect::new(0.0, 0.0, w as f64, h as f64)));
     }
 
     if let Some((cx, cy)) = s.cursor {
@@ -311,6 +321,7 @@ pub fn bounds(s: &Scene, item: &Item) -> IRect {
     let t = s.theme;
     let (w, h) = s.size();
     match item {
+        Item::Reveal(r) => IRect::around(r.rounded(), 0.0),
         Item::Selection(r) => IRect::around(*r, (t.border_width.max(0.0) as f64).max(t.handle_size as f64 / 2.0 + 1.0) + 2.0),
         Item::Hover(r) => IRect::around(*r, t.border_width.max(0.0) as f64 + 2.0),
         Item::Label { text, x, y, size, .. } => {
@@ -443,13 +454,12 @@ pub fn repaint(s: &Scene, items: &[Item], r: IRect, dst: &mut [u8], w: u32, h: u
 fn paint_item(s: &Scene, item: &Item, tg: &mut Target, region: IRect) {
     let t = s.theme;
     match item {
+        Item::Reveal(r) => reveal(s, tg, *r, region),
         Item::Selection(r) => {
-            reveal(s, tg, *r, region);
             outline(tg, *r, t);
             handles(tg, *r, t);
         }
         Item::Hover(r) => {
-            reveal(s, tg, *r, region);
             fill(tg, *r, t.window_highlight());
             outline(tg, *r, t);
         }
@@ -1193,6 +1203,63 @@ mod tests {
         paint_region(&scene, &its, &mut Target { pm: pm.as_mut(), ox: 0, oy: 0 });
         let img = crate::capture::Image { width: w, height: h, data: pm.take() };
         std::fs::write(out, img.encode_png().unwrap()).unwrap();
+    }
+
+    /// A drawing under the selection's edge must not cover the border.
+    #[test]
+    fn selection_border_is_above_drawings() {
+        use crate::overlay::editor::{Editor, PALETTE};
+        let shot = shot();
+        let theme = Theme::default();
+        let text = Text::load("sans-serif").unwrap();
+        let backdrop = Backdrop::new(&shot, 1920, 1080, &theme);
+        let fx = FxCache::default();
+        let mut ed = Editor::new(Rect::new(0.0, 0.0, 1920.0, 1080.0));
+        ed.pick(Mode::Draw(Tool::Pixelate));
+        ed.begin((100.0, 100.0), theme.accent);
+        ed.draw_to((600.0, 600.0));
+        ed.end_draw();
+        ed.pick(Mode::Select);
+        let sel = Rect::new(300.0, 300.0, 600.0, 400.0); // its top-left edge crosses the patch
+        let scene = Scene {
+            theme: &theme,
+            text: &text,
+            backdrop: &backdrop,
+            shot: &shot,
+            cursor: None,
+            selection: Some(sel),
+            hover: None,
+            label_area: Rect::new(0.0, 0.0, 1920.0, 1080.0),
+            magnifier: false,
+            edit: Some(EditView {
+                annotations: ed.annotations.clone(),
+                typing: None,
+                toolbar: ToolbarView {
+                    tb: ed.toolbar(),
+                    hover: None,
+                    mode: ed.mode,
+                    swatch: ed.swatch,
+                    swatches: std::iter::once(theme.accent).chain(PALETTE).collect(),
+                    can_undo: ed.can_undo(),
+                    can_redo: ed.can_redo(),
+                },
+                hint: None,
+                outline: None,
+            }),
+            fx: &fx,
+        };
+        let its = items(&scene);
+        let pos = |f: &dyn Fn(&Item) -> bool| its.iter().position(|i| f(i)).unwrap();
+        let annot = pos(&|i| matches!(i, Item::Annot(_)));
+        assert!(pos(&|i| matches!(i, Item::Reveal(_))) < annot);
+        assert!(pos(&|i| matches!(i, Item::Selection(_))) > annot);
+        assert!(pos(&|i| matches!(i, Item::Label { text, .. } if text.contains('×'))) > annot);
+        // The border pixel on the left edge, inside the pixelated area, is the accent.
+        let pm = full(&scene, &its);
+        let i = (450 * 1920 + 299) * 4;
+        let px = &pm.data()[i..i + 4];
+        let a = theme.accent;
+        assert_eq!((px[0], px[1], px[2]), (a.b, a.g, a.r), "accent border over the pixelated patch");
     }
 
     #[test]
