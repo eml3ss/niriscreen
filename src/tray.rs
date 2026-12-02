@@ -61,10 +61,19 @@ pub fn run() -> Result<()> {
     }
 }
 
+fn lock_path() -> PathBuf {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    dir.join("niriscreen-tray.lock")
+}
+
+/// Whether a tray process currently holds the lock.
+pub fn is_running() -> bool {
+    std::fs::File::create(lock_path()).is_ok_and(|f| f.try_lock().is_err())
+}
+
 /// Holds an exclusive lock for the process lifetime; a second tray exits at once.
 fn single_instance() -> Result<std::fs::File> {
-    let dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    let f = std::fs::File::create(dir.join("niriscreen-tray.lock"))?;
+    let f = std::fs::File::create(lock_path())?;
     if f.try_lock().is_err() {
         bail!("{}", tr!("трей уже запущен", "the tray is already running"));
     }
@@ -100,6 +109,11 @@ fn self_exe() -> PathBuf {
     }
     let sibling = exe.with_file_name("niriscreen");
     if sibling.exists() { sibling } else { PathBuf::from("niriscreen") }
+}
+
+/// Main binary path (for launchers and desktop entries).
+pub fn main_exe() -> PathBuf {
+    self_exe()
 }
 
 pub fn settings_exe() -> PathBuf {
@@ -227,6 +241,15 @@ impl ksni::Tray for NiriTray {
         );
         items
     }
+}
+
+/// Opens the settings window without waiting for it.
+pub fn open_settings() -> Result<()> {
+    Command::new(settings_exe())
+        .stdin(std::process::Stdio::null())
+        .spawn()
+        .context("starting niriscreen-settings")?;
+    Ok(())
 }
 
 /// Starts the tray detached from the caller (used after `binds sync` enables autostart,

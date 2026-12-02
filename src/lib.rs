@@ -3,6 +3,7 @@
 
 pub mod capture;
 pub mod config;
+pub mod desktop;
 pub mod encode;
 pub mod geometry;
 pub mod i18n;

@@ -11,7 +11,7 @@ use niriscreen::config::{self, CaptureKind, Config, Task};
 use niriscreen::niri::binds::{self, IncludeState, NiriConfig, SyncNote};
 use niriscreen::overlay::{self, Selection};
 use niriscreen::theme::{self, Theme};
-use niriscreen::{i18n, icon, niri, paths, pipeline, tr, tray, trf};
+use niriscreen::{desktop, i18n, icon, niri, paths, pipeline, tr, tray, trf};
 
 /// ShareX-style screenshot tool for niri.
 #[derive(Parser)]
@@ -41,6 +41,8 @@ enum Cmd {
     },
     /// Tray icon (the only resident process; started by niri when tray.autostart is on).
     Tray,
+    /// What the launcher shortcut runs: start the tray, or open the settings if it runs.
+    Launch,
     /// Open the settings window (a separate process that exits when closed).
     Settings,
     /// Theme file: show it or change values (open overlays repaint immediately).
@@ -58,7 +60,7 @@ enum Cmd {
         #[arg(short, default_value_t = 10)]
         n: usize,
     },
-    /// Write default config.toml and theme.json, install the icon.
+    /// Write default config.toml and theme.json, install the icon and launcher entry.
     Init {
         /// Overwrite existing files.
         #[arg(long)]
@@ -123,6 +125,13 @@ fn real_main(cli: Cli) -> Result<()> {
         }
         Cmd::Capture { kind, delay } => capture_and_process(&cfg, kind.id(), kind, &cfg.capture.default_tasks, delay),
         Cmd::Tray => tray::run(),
+        Cmd::Launch => {
+            if tray::is_running() {
+                tray::open_settings()
+            } else {
+                tray::start_detached()
+            }
+        }
         Cmd::Settings => {
             let exe = tray::settings_exe();
             let status = Command::new(&exe).status().with_context(|| format!("{}", exe.display()))?;
@@ -392,5 +401,6 @@ fn init(force: bool) -> Result<()> {
     }
     let theme = Theme::load(&theme_path).unwrap_or_default();
     println!("{written} {}", icon::install_user_icon(&theme)?.display());
+    println!("{written} {}", desktop::install()?.display());
     Ok(())
 }

@@ -50,6 +50,7 @@ niri (keys) ──spawn──▶ niriscreen run <workflow>
 niriscreen run region              # what niri runs
 niriscreen tray                    # tray icon (usually started by niri)
 niriscreen settings                # settings window
+niriscreen launch                  # launcher shortcut: start the tray, or open settings if it runs
 niriscreen capture screen|all|window|region|last-region [-d 3]
 niriscreen theme                   # effective theme with defaults filled in
 niriscreen theme accent '#f5c2e7'  # also repaints an open overlay
@@ -65,6 +66,10 @@ niriscreen history
 The tray icon is a white glyph (`icon::TRAY_SVG`) and doesn't follow the palette. Left click captures a region.
 The menu has every workflow, the screenshots folder, recent captures, settings and quit.
 The tray watches `config.toml`, so labels and language update live.
+
+`niriscreen init` also writes `~/.local/share/applications/niriscreen.desktop` with absolute paths
+to the installed binaries. Opening it starts the tray, or opens the settings if the tray is already
+running; its actions take a region, screen or window screenshot, or open the settings.
 
 In the settings window every change is written right away: to `config.toml`, to `theme.json`
 (an open overlay repaints) and, when keys change, to the niri config. A key is recorded by
@@ -119,7 +124,7 @@ Requires system libjxl, libavif, libwebp, GTK 4.18+, libadwaita 1.7+ and libclan
 
 ```
 cargo install --path .     # installs niriscreen and niriscreen-settings
-niriscreen init            # config files and the app icon
+niriscreen init            # config files, app icon and launcher entry
 niriscreen binds sync --add-include
 ```
 
