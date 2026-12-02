@@ -34,10 +34,12 @@ pub enum Tool {
     Step,
     Blur,
     Pixelate,
+    /// Smart eraser: a rectangle filled with the colour under the first click.
+    Eraser,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 10] = [
+    pub const ALL: [Tool; 11] = [
         Tool::Rect,
         Tool::Ellipse,
         Tool::Arrow,
@@ -48,6 +50,7 @@ impl Tool {
         Tool::Step,
         Tool::Blur,
         Tool::Pixelate,
+        Tool::Eraser,
     ];
 
     pub fn label(self) -> &'static str {
@@ -62,6 +65,7 @@ impl Tool {
             Tool::Step => tr!("Нумерация", "Step number"),
             Tool::Blur => tr!("Размытие", "Blur"),
             Tool::Pixelate => tr!("Пикселизация", "Pixelate"),
+            Tool::Eraser => tr!("Умный ластик", "Smart eraser"),
         }
     }
 
@@ -78,6 +82,7 @@ impl Tool {
             Tool::Step => 'n',
             Tool::Blur => 'b',
             Tool::Pixelate => 'x',
+            Tool::Eraser => 'i',
         }
     }
 
@@ -94,7 +99,12 @@ impl Tool {
     }
 
     pub fn uses_color(self) -> bool {
-        !matches!(self, Tool::Blur | Tool::Pixelate)
+        !matches!(self, Tool::Blur | Tool::Pixelate | Tool::Eraser)
+    }
+
+    /// Whether the wheel changes anything (the smart eraser has no size).
+    pub fn sized(self) -> bool {
+        self != Tool::Eraser
     }
 }
 
@@ -111,6 +121,8 @@ pub enum Shape {
     Step { at: P, n: u32 },
     Blur { a: P, b: P },
     Pixelate { a: P, b: P },
+    /// Solid rectangle (smart eraser); the annotation's colour is the sampled one.
+    Fill { a: P, b: P },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -135,6 +147,7 @@ impl Annotation {
             Tool::Step => Shape::Step { at: p, n: 1 },
             Tool::Blur => Shape::Blur { a: p, b: p },
             Tool::Pixelate => Shape::Pixelate { a: p, b: p },
+            Tool::Eraser => Shape::Fill { a: p, b: p },
         };
         Annotation { shape, color, size }
     }
@@ -147,7 +160,8 @@ impl Annotation {
             | Shape::Arrow { b, .. }
             | Shape::Line { b, .. }
             | Shape::Blur { b, .. }
-            | Shape::Pixelate { b, .. } => *b = p,
+            | Shape::Pixelate { b, .. }
+            | Shape::Fill { b, .. } => *b = p,
             Shape::Pen { pts } | Shape::Marker { pts } => {
                 if pts.last().is_none_or(|l| (l.0 - p.0).hypot(l.1 - p.1) >= 1.5) {
                     pts.push(p);
@@ -181,9 +195,11 @@ impl Annotation {
     pub fn is_meaningful(&self) -> bool {
         let span = |a: &P, b: &P| (a.0 - b.0).abs().max((a.1 - b.1).abs());
         match &self.shape {
-            Shape::Rect { a, b } | Shape::Ellipse { a, b } | Shape::Blur { a, b } | Shape::Pixelate { a, b } => {
-                (a.0 - b.0).abs() >= 3.0 && (a.1 - b.1).abs() >= 3.0
-            }
+            Shape::Rect { a, b }
+            | Shape::Ellipse { a, b }
+            | Shape::Blur { a, b }
+            | Shape::Pixelate { a, b }
+            | Shape::Fill { a, b } => (a.0 - b.0).abs() >= 3.0 && (a.1 - b.1).abs() >= 3.0,
             Shape::Arrow { a, b } | Shape::Line { a, b } => span(a, b) >= 3.0,
             Shape::Pen { .. } | Shape::Marker { .. } | Shape::Step { .. } => true,
             Shape::Text { text, .. } => !text.trim().is_empty(),
@@ -191,7 +207,52 @@ impl Annotation {
     }
 
     pub fn translated(&self, dx: f64, dy: f64) -> Annotation {
-        let m = |p: &P| (p.0 + dx, p.1 + dy);
+        self.mapped(|p| (p.0 + dx, p.1 + dy))
+    }
+
+    /// Scaled by (`sx`, `sy`) around `anchor` (a corner that stays put). Text and step
+    /// numbers scale uniformly by `sx` (their size with them); stroke widths stay.
+    pub fn scaled(&self, anchor: P, sx: f64, sy: f64) -> Annotation {
+        let (sx, sy) = match self.shape {
+            Shape::Text { .. } | Shape::Step { .. } => (sx.abs(), sx.abs()),
+            _ => (sx, sy),
+        };
+        let mut out = self.mapped(|p| (anchor.0 + (p.0 - anchor.0) * sx, anchor.1 + (p.1 - anchor.1) * sy));
+        if matches!(self.shape, Shape::Text { .. } | Shape::Step { .. }) {
+            out.size = (self.size * sx as f32).clamp(4.0, 400.0);
+        }
+        out
+    }
+
+    /// The shape's own box (its points, or the text / circle), without stroke widths:
+    /// what resizing stretches.
+    pub fn frame(&self, text: &Text) -> Rect {
+        let s = self.size as f64;
+        match &self.shape {
+            Shape::Pen { pts } | Shape::Marker { pts } => {
+                let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+                for p in pts {
+                    (x0, y0, x1, y1) = (x0.min(p.0), y0.min(p.1), x1.max(p.0), y1.max(p.1));
+                }
+                Rect::new(x0, y0, x1 - x0, y1 - y0)
+            }
+            Shape::Text { at, text: t } => {
+                let (w, asc, desc) = text.bold().measure(if t.is_empty() { " " } else { t }, self.size);
+                Rect::new(at.0, at.1, w as f64, (asc + desc) as f64)
+            }
+            Shape::Step { at, .. } => Rect::new(at.0 - s, at.1 - s, 2.0 * s, 2.0 * s),
+            Shape::Rect { a, b }
+            | Shape::Ellipse { a, b }
+            | Shape::Arrow { a, b }
+            | Shape::Line { a, b }
+            | Shape::Blur { a, b }
+            | Shape::Pixelate { a, b }
+            | Shape::Fill { a, b } => Rect::from_points(*a, *b),
+        }
+    }
+
+    /// The same annotation with every point passed through `m`.
+    fn mapped(&self, m: impl Fn(&P) -> P) -> Annotation {
         let shape = match &self.shape {
             Shape::Rect { a, b } => Shape::Rect { a: m(a), b: m(b) },
             Shape::Ellipse { a, b } => Shape::Ellipse { a: m(a), b: m(b) },
@@ -203,6 +264,7 @@ impl Annotation {
             Shape::Step { at, n } => Shape::Step { at: m(at), n: *n },
             Shape::Blur { a, b } => Shape::Blur { a: m(a), b: m(b) },
             Shape::Pixelate { a, b } => Shape::Pixelate { a: m(a), b: m(b) },
+            Shape::Fill { a, b } => Shape::Fill { a: m(a), b: m(b) },
         };
         Annotation { shape, ..self.clone() }
     }
@@ -229,7 +291,7 @@ impl Annotation {
                 Rect::new(at.0 - 2.0, at.1 - 2.0, w as f64 + 6.0, (asc + desc) as f64 + 4.0)
             }
             Shape::Step { at, .. } => around(&[*at], s + 2.0),
-            Shape::Blur { a, b } | Shape::Pixelate { a, b } => around(&[*a, *b], 1.0),
+            Shape::Blur { a, b } | Shape::Pixelate { a, b } | Shape::Fill { a, b } => around(&[*a, *b], 1.0),
         }
     }
 }
@@ -431,6 +493,12 @@ pub fn paint(a: &Annotation, cv: &mut Canvas, text: &Text, source: &Pixmap, fx: 
             let x = (at.0 as f32 - w / 2.0) * cv.scale;
             let y = (at.1 as f32 + (asc - desc) / 2.0) * cv.scale;
             text.draw(cv.pm, &label, x, y, size * cv.scale, ink, cv.ox, cv.oy);
+        }
+        Shape::Fill { a: p, b } => {
+            let r = SkRect::from_ltrb(p.0.min(b.0) as f32, p.1.min(b.1) as f32, p.0.max(b.0) as f32, p.1.max(b.1) as f32);
+            let mut solid = paint_of(a.color);
+            solid.anti_alias = false; // hard edges: it should look like part of the picture
+            cv.fill(r.map(PathBuilder::from_rect), &solid);
         }
         Shape::Blur { a: p, b } | Shape::Pixelate { a: p, b } => {
             let pixelate = matches!(a.shape, Shape::Pixelate { .. });
@@ -755,5 +823,20 @@ mod tests {
         apply(&mut big, std::slice::from_ref(&a), outer, &text);
         let got = big.crop(Rect::new(sel.x - outer.x, sel.y - outer.y, sel.w, sel.h)).unwrap();
         assert!(got.data == overlay.crop(sel).unwrap().data, "capture differs from the overlay");
+    }
+
+    #[test]
+    fn smart_eraser_fills_with_its_colour() {
+        let text = Text::load("sans-serif").unwrap();
+        let mut img = image(100, 60);
+        let c = Color::rgb(10, 200, 30);
+        let mut a = Annotation::start(Tool::Eraser, (20.0, 10.0), c, Tool::Eraser.default_size());
+        a.drag_to((60.0, 40.0));
+        assert!(a.is_meaningful());
+        apply(&mut img, &[a], Rect::new(0.0, 0.0, 100.0, 60.0), &text);
+        for (x, y) in [(20, 10), (40, 25), (59, 39)] {
+            assert_eq!(img.pixel(x, y).unwrap(), [30, 200, 10, 255], "solid inside at ({x}, {y})");
+        }
+        assert_ne!(img.pixel(60, 40).unwrap(), [30, 200, 10, 255], "hard edge");
     }
 }

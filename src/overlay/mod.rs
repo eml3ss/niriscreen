@@ -561,7 +561,8 @@ impl App {
             hint,
             outline: match (e.mode, e.drag) {
                 (_, Some(Drag::Shape { idx, .. })) => Some(idx),
-                (Mode::Move, _) => e.hover_shape,
+                (_, Some(Drag::Resize { idx, .. })) => Some(idx),
+                (Mode::Move | Mode::Resize, _) => e.hover_shape,
                 _ => None,
             }
             .and_then(|i| e.annotations.get(i))

@@ -75,6 +75,30 @@ impl IRect {
         self.x < o.x + o.w && o.x < self.x + self.w && self.y < o.y + o.h && o.y < self.y + self.h
     }
 
+    fn intersection(&self, o: &IRect) -> Option<IRect> {
+        let x0 = self.x.max(o.x);
+        let y0 = self.y.max(o.y);
+        let x1 = (self.x + self.w).min(o.x + o.w);
+        let y1 = (self.y + self.h).min(o.y + o.h);
+        (x1 > x0 && y1 > y0).then(|| IRect::new(x0, y0, x1 - x0, y1 - y0))
+    }
+
+    /// The parts of `self` outside `o` (up to four strips).
+    fn minus(&self, o: &IRect) -> Vec<IRect> {
+        let Some(i) = self.intersection(o) else { return vec![*self] };
+        let (x1, y1) = (self.x + self.w, self.y + self.h);
+        let (ix1, iy1) = (i.x + i.w, i.y + i.h);
+        [
+            IRect::new(self.x, self.y, self.w, i.y - self.y),
+            IRect::new(self.x, iy1, self.w, y1 - iy1),
+            IRect::new(self.x, i.y, i.x - self.x, i.h),
+            IRect::new(ix1, i.y, x1 - ix1, i.h),
+        ]
+        .into_iter()
+        .filter(|r| !r.is_empty())
+        .collect()
+    }
+
     fn union(&self, o: &IRect) -> IRect {
         let x0 = self.x.min(o.x);
         let y0 = self.y.min(o.y);
@@ -208,7 +232,8 @@ pub enum Item {
     Magnifier { cx: f64, cy: f64 },
     Annot(Annotation),
     Caret { x: f32, y: f32, h: f32, color: Color },
-    Outline(Rect),
+    /// Dashed frame around a shape; `handles` adds corner squares (resize mode).
+    Outline { r: Rect, handles: bool },
     Toolbar(ToolbarView),
 }
 
@@ -236,7 +261,7 @@ pub fn items(s: &Scene) -> Vec<Item> {
             out.push(Item::Caret { x: (at.0 as f32 + w + 1.0).round(), y: at.1 as f32, h: asc + desc, color: a.color });
         }
         if let Some(r) = edit.outline {
-            out.push(Item::Outline(r));
+            out.push(Item::Outline { r, handles: edit.toolbar.mode == Mode::Resize });
         }
     }
 
@@ -339,23 +364,59 @@ pub fn bounds(s: &Scene, item: &Item) -> IRect {
         }
         Item::Annot(a) => IRect::around(a.bounds(s.text), 1.0),
         Item::Caret { x, y, h, .. } => IRect::around(Rect::new(*x as f64, *y as f64, 2.0, *h as f64), 1.0),
-        Item::Outline(r) => IRect::around(*r, 3.0),
+        Item::Outline { r, .. } => IRect::around(*r, 6.0),
         Item::Toolbar(v) => IRect::around(v.tb.rect, 3.0),
     }
 }
 
 /// Areas to repaint between two frames: every item that appeared, vanished or changed.
 /// `prev_bounds` are the bounds `prev` had when it was painted.
+///
+/// The selection's bright area and frame are big but change only near their edges while
+/// the selection is dragged: for those, only what differs is repainted (a big selection
+/// would otherwise repaint, and send to the compositor, its whole area every frame).
 pub fn damage(s: &Scene, prev: &[Item], prev_bounds: &[IRect], cur: &[Item]) -> Vec<IRect> {
     let mut out = Vec::new();
+    let reveal = |items: &[Item]| items.iter().find_map(|i| if let Item::Reveal(r) = i { Some(*r) } else { None });
+    let frame = |items: &[Item]| items.iter().find_map(|i| if let Item::Selection(r) = i { Some(*r) } else { None });
+    let changed = |a: Option<Rect>, b: Option<Rect>| match (a, b) {
+        (Some(a), Some(b)) if a != b => Some((a, b)),
+        _ => None,
+    };
+    let reveal_pair = changed(reveal(prev), reveal(cur));
+    let frame_pair = changed(frame(prev), frame(cur));
+    let edge_only = |it: &Item| match it {
+        Item::Reveal(_) => reveal_pair.is_some(),
+        Item::Selection(_) => frame_pair.is_some(),
+        _ => false,
+    };
     for (it, b) in prev.iter().zip(prev_bounds) {
-        if !cur.contains(it) {
+        if !cur.contains(it) && !edge_only(it) {
             out.push(*b);
         }
     }
     for it in cur {
-        if !prev.contains(it) {
+        if !prev.contains(it) && !edge_only(it) {
             out.push(bounds(s, it));
+        }
+    }
+    if let Some((a, b)) = reveal_pair {
+        let (a, b) = (IRect::around(a.rounded(), 0.0), IRect::around(b.rounded(), 0.0));
+        out.extend(a.minus(&b));
+        out.extend(b.minus(&a));
+    }
+    if let Some((a, b)) = frame_pair {
+        for r in [a, b] {
+            let outer = bounds(s, &Item::Selection(r));
+            // Inside the frame by as much as it reaches outside: untouched by it.
+            let pad = (r.x - outer.x as f64).max(0.0);
+            let inner = IRect::new(
+                (r.x + pad).ceil() as i32,
+                (r.y + pad).ceil() as i32,
+                ((r.x + r.w - pad).floor() - (r.x + pad).ceil()) as i32,
+                ((r.y + r.h - pad).floor() - (r.y + pad).ceil()) as i32,
+            );
+            if inner.is_empty() { out.push(outer) } else { out.extend(outer.minus(&inner)) }
         }
     }
     out
@@ -482,11 +543,18 @@ fn paint_item(s: &Scene, item: &Item, tg: &mut Target, region: IRect) {
             annotate::paint(a, &mut cv, s.text, &s.backdrop.bright, s.fx);
         }
         Item::Caret { x, y, h, color } => tg.fill_rect(tg.rect(*x, *y, 1.5, *h), &paint(*color)),
-        Item::Outline(r) => {
+        Item::Outline { r, handles } => {
             let dash = tiny_skia::StrokeDash::new(vec![5.0, 4.0], 0.0);
             let stroke = Stroke { width: 1.5, dash, ..Default::default() };
             let path = rounded(r.x as f32, r.y as f32, r.w as f32, r.h as f32, 4.0);
             tg.stroke_path(path, &paint(s.theme.accent), &stroke);
+            if *handles {
+                for (x, y) in [(r.x, r.y), (r.x + r.w, r.y), (r.x, r.y + r.h), (r.x + r.w, r.y + r.h)] {
+                    let sq = rounded(x as f32 - 4.0, y as f32 - 4.0, 8.0, 8.0, 2.0);
+                    tg.fill_path(sq.clone(), &paint(s.theme.accent));
+                    tg.stroke_path(sq, &paint(s.theme.on_accent), &Stroke { width: 1.0, ..Default::default() });
+                }
+            }
         }
         Item::Toolbar(v) => toolbar(s, tg, v),
     }
@@ -538,6 +606,7 @@ fn toolbar(s: &Scene, tg: &mut Target, v: &ToolbarView) {
                     Hit::Tool(tool) => v.mode == Mode::Draw(*tool),
                     Hit::Select => v.mode == Mode::Select,
                     Hit::Move => v.mode == Mode::Move,
+                    Hit::Resize => v.mode == Mode::Resize,
                     _ => false,
                 };
                 let disabled = (*hit == Hit::Undo && !v.can_undo) || (*hit == Hit::Redo && !v.can_redo);
@@ -620,6 +689,25 @@ fn icon(tg: &mut Target, hit: Hit, cx: f32, cy: f32, c: Color) {
                     tg.fill_rect(tg.rect(cx - 7.5 + i as f32 * 5.0, cy - 7.5 + j as f32 * 5.0, 5.0, 5.0), &paint(c.with_alpha(a)));
                 }
             }
+        }
+        Hit::Tool(Tool::Eraser) => {
+            // An eraser block, tilted, with its sleeve filled and a sparkle.
+            tg.stroke_path(seg(&[(-8.0, 3.0), (-1.0, -4.0), (5.0, 2.0), (-2.0, 9.0), (-5.0, 9.0), (-8.0, 6.0), (-8.0, 3.0)]), &p, &line);
+            let mut tip = PathBuilder::new();
+            tip.move_to(cx - 1.0, cy - 4.0);
+            tip.line_to(cx + 3.0, cy - 8.0);
+            tip.line_to(cx + 9.0, cy - 2.0);
+            tip.line_to(cx + 5.0, cy + 2.0);
+            tip.close();
+            tg.fill_path(tip.finish(), &p);
+            tg.stroke_path(seg(&[(2.0, 9.0), (8.0, 9.0)]), &p, &line);
+        }
+        Hit::Resize => {
+            // A corner box with a diagonal double arrow.
+            tg.stroke_path(seg(&[(-8.0, -1.0), (-8.0, 8.0), (1.0, 8.0)]), &p, &line);
+            tg.stroke_path(seg(&[(-4.0, 4.0), (7.0, -7.0)]), &p, &line);
+            tg.stroke_path(seg(&[(1.0, -7.0), (7.0, -7.0), (7.0, -1.0)]), &p, &line);
+            tg.stroke_path(seg(&[(-4.0, -1.0), (-4.0, 4.0), (1.0, 4.0)]), &p, &line);
         }
         Hit::Undo | Hit::Redo => {
             let m = if hit == Hit::Undo { 1.0 } else { -1.0 };
@@ -978,6 +1066,10 @@ mod tests {
             scene((900.0, 1050.0), None), // near the hint bar: it fades
             scene((950.0, 700.0), Some(Rect::from_points((300.0, 200.0), (950.0, 700.0)))),
             scene((600.0, 400.0), Some(Rect::from_points((300.0, 200.0), (600.0, 400.0)))),
+            // Moved and resized on every side, fractional edges, then somewhere else entirely.
+            scene((640.75, 433.5), Some(Rect::from_points((310.5, 205.25), (640.75, 433.5)))),
+            scene((1500.0, 900.0), Some(Rect::from_points((1200.0, 700.0), (1500.0, 900.0)))),
+            scene((1300.0, 750.0), Some(Rect::from_points((1290.0, 745.0), (1300.0, 750.0)))),
             scene((1900.0, 20.0), None), // magnifier flips sides
         ];
         let first = items(&frames[0]);
@@ -1097,7 +1189,8 @@ mod tests {
                     hint: ed.size_label(),
                     outline: match (ed.mode, ed.drag) {
                         (_, Some(crate::overlay::editor::Drag::Shape { idx, .. })) => Some(idx),
-                        (Mode::Move, _) => ed.hover_shape,
+                        (_, Some(crate::overlay::editor::Drag::Resize { idx, .. })) => Some(idx),
+                        (Mode::Move | Mode::Resize, _) => ed.hover_shape,
                         _ => None,
                     }
                     .and_then(|i| ed.annotations.get(i))
@@ -1110,7 +1203,7 @@ mod tests {
             }
         };
         let accent = theme.accent;
-        let steps: Vec<Box<dyn Fn(&mut St)>> = vec![
+        let steps: Vec<Box<dyn Fn(&mut St) + '_>> = vec![
             Box::new(|s| s.cursor = Some((910.5, 507.25))),
             Box::new(|s| s.ed.hover = Some(Hit::Tool(Tool::Arrow))),
             Box::new(|s| s.ed.hover = Some(Hit::Select)),
@@ -1142,6 +1235,17 @@ mod tests {
             Box::new(|s| s.ed.move_to((620.0, 460.0))),
             Box::new(|s| s.ed.end_move()),
             Box::new(|s| s.ed.undo()),
+            // Smart eraser (colour set by the overlay from the screenshot), then resizing.
+            Box::new(|s| s.ed.pick(Mode::Draw(Tool::Eraser))),
+            Box::new(move |s| s.ed.begin((1100.0, 200.0), accent)),
+            Box::new(|s| s.ed.draw_to((1180.5, 260.25), false)),
+            Box::new(|s| s.ed.end_draw()),
+            Box::new(|s| s.ed.pick(Mode::Resize)),
+            Box::new(|s| s.ed.hover_shape = Some(0)), // dashed outline with corner handles
+            Box::new(|s| s.ed.begin_resize(0, (600.0, 410.0), &text)),
+            Box::new(|s| s.ed.resize_to((680.5, 470.25), false)),
+            Box::new(|s| s.ed.resize_to((650.0, 520.0), true)),
+            Box::new(|s| s.ed.end_move()),
             Box::new(|s| s.ed.pick(Mode::Select)), // back to selection: crosshair + magnifier
             Box::new(|s| s.cursor = Some((705.0, 280.0))), // magnifier over the blur
             Box::new(|s| s.sel = Some(Rect::from_points((350.0, 250.0), (705.0, 280.0)))),
@@ -1200,8 +1304,8 @@ mod tests {
         ed.begin((300.0, 420.0), theme.accent);
         ed.draw_to((520.0, 300.0), false);
         ed.end_draw();
-        ed.pick(Mode::Move);
-        ed.hover = Some(Hit::Tool(Tool::Pen));
+        ed.pick(Mode::Resize);
+        ed.hover = Some(Hit::Tool(Tool::Eraser));
         let outline = ed.annotations.first().map(|a| {
             let b = a.bounds(&text);
             Rect::new(b.x - 3.0, b.y - 3.0, b.w + 6.0, b.h + 6.0)

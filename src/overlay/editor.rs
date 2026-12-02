@@ -1,8 +1,8 @@
 //! The drawing toolbar, shown as soon as the overlay opens.
 //!
 //! The first tool is region selection: dragging a region captures it right away, with
-//! everything drawn so far. Move drags shapes already drawn; the other tools draw on the
-//! frozen screen. All coordinates are global (like the selection), so drawing and the
+//! everything drawn so far. Move drags shapes already drawn and Resize stretches them;
+//! the other tools draw on the frozen screen. All coordinates are global (like the selection), so drawing and the
 //! toolbar work across monitors.
 
 use crate::annotate::{Annotation, Shape, Tool};
@@ -24,6 +24,8 @@ pub enum Hit {
     Select,
     /// Drag shapes already drawn.
     Move,
+    /// Stretch shapes already drawn.
+    Resize,
     Tool(Tool),
     Swatch(usize),
     Undo,
@@ -35,12 +37,15 @@ pub enum Hit {
 pub const SELECT_KEY: char = 's';
 /// Shortcut of the move tool.
 pub const MOVE_KEY: char = 'v';
+/// Shortcut of the resize tool (Ctrl+Z stays undo).
+pub const RESIZE_KEY: char = 'z';
 
 /// What the left button does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Select,
     Move,
+    Resize,
     Draw(Tool),
 }
 
@@ -49,13 +54,14 @@ impl Hit {
         match self {
             Hit::Grip => tr!("Перетащить панель", "Drag the toolbar").into(),
             Hit::Panel => String::new(),
-            Hit::Select => tr!("Выделение области  (S)", "Select a region  (S)").into(),
-            Hit::Move => tr!("Перемещение фигур  (V)", "Move shapes  (V)").into(),
-            Hit::Tool(t) => format!("{}  ({})", t.label(), t.key().to_ascii_uppercase()),
+            Hit::Select => tr!("Выделение области (S)", "Select a region (S)").into(),
+            Hit::Move => tr!("Перемещение фигур (V)", "Move shapes (V)").into(),
+            Hit::Resize => tr!("Размер фигур (Z), Shift — с пропорциями", "Resize shapes (Z), Shift keeps proportions").into(),
+            Hit::Tool(t) => format!("{} ({})", t.label(), t.key().to_ascii_uppercase()),
             Hit::Swatch(_) => tr!("Цвет", "Colour").into(),
-            Hit::Undo => tr!("Отменить  (Ctrl+Z)", "Undo  (Ctrl+Z)").into(),
-            Hit::Redo => tr!("Повторить  (Ctrl+Y)", "Redo  (Ctrl+Y)").into(),
-            Hit::Close => tr!("Закрыть  (Esc)", "Close  (Esc)").into(),
+            Hit::Undo => tr!("Отменить (Ctrl+Z)", "Undo (Ctrl+Z)").into(),
+            Hit::Redo => tr!("Повторить (Ctrl+Y)", "Redo (Ctrl+Y)").into(),
+            Hit::Close => tr!("Закрыть (Esc)", "Close (Esc)").into(),
         }
     }
 }
@@ -109,7 +115,7 @@ fn layout(x: f64, y: f64) -> Toolbar {
     };
     buttons.push((Hit::Grip, Rect::new(cx, top, GRIP, BTN)));
     cx += GRIP + GAP;
-    for h in [Hit::Select, Hit::Move] {
+    for h in [Hit::Select, Hit::Move, Hit::Resize] {
         buttons.push((h, Rect::new(cx, top, BTN, BTN)));
         cx += BTN + GAP;
     }
@@ -139,6 +145,10 @@ pub enum Drag {
     Draw,
     /// Moving annotation `idx`; `last` is the previous pointer position.
     Shape { idx: usize, last: P, moved: bool },
+    /// Resizing annotation `idx` (its state at the start is `Editor::resizing`):
+    /// `anchor` is the corner that stays, `corner` the grabbed one, `press` where the
+    /// pointer went down.
+    Resize { idx: usize, anchor: P, corner: P, press: P, moved: bool },
 }
 
 pub struct Editor {
@@ -159,8 +169,10 @@ pub struct Editor {
     toolbar_at: Option<P>,
     pub drag: Option<Drag>,
     pub hover: Option<Hit>,
-    /// Shape under the pointer in move mode.
+    /// Shape under the pointer in move and resize mode.
     pub hover_shape: Option<usize>,
+    /// The shape being resized, as it was when the drag started.
+    resizing: Option<Annotation>,
 }
 
 impl Editor {
@@ -180,6 +192,7 @@ impl Editor {
             drag: None,
             hover: None,
             hover_shape: None,
+            resizing: None,
         }
     }
 
@@ -201,7 +214,7 @@ impl Editor {
 
     /// Mouse wheel: thicker / thinner, stronger / weaker, bigger / smaller.
     pub fn adjust_size(&mut self, steps: f64) {
-        let Some(tool) = self.tool() else { return };
+        let Some(tool) = self.tool().filter(|t| t.sized()) else { return };
         let i = Tool::ALL.iter().position(|t| *t == tool).unwrap();
         let step = if self.sizes[i] >= 10.0 { 2.0 } else { 1.0 };
         self.sizes[i] = (self.sizes[i] + steps as f32 * step).clamp(1.0, 96.0);
@@ -211,7 +224,7 @@ impl Editor {
     }
 
     pub fn size_label(&self) -> Option<String> {
-        let tool = self.tool()?;
+        let tool = self.tool().filter(|t| t.sized())?;
         Some(trf!("{}: {}", "{}: {}", tool.label(), self.size(tool)))
     }
 
@@ -358,10 +371,50 @@ impl Editor {
     }
 
     pub fn end_move(&mut self) {
-        if let Some(Drag::Shape { moved: false, .. }) = self.drag {
+        if let Some(Drag::Shape { moved: false, .. } | Drag::Resize { moved: false, .. }) = self.drag {
             self.history.pop(); // a click without moving changes nothing
         }
         self.drag = None;
+        self.resizing = None;
+    }
+
+    /// Grabs shape `idx` for resizing at `p`: the corner of its frame nearest to `p`
+    /// follows the pointer, the opposite one stays.
+    pub fn begin_resize(&mut self, idx: usize, p: P, text: &Text) {
+        self.commit_text();
+        let Some(a) = self.annotations.get(idx) else { return };
+        let f = a.frame(text);
+        let (left, top) = (p.0 < f.x + f.w / 2.0, p.1 < f.y + f.h / 2.0);
+        let corner = (if left { f.x } else { f.x + f.w }, if top { f.y } else { f.y + f.h });
+        let anchor = (if left { f.x + f.w } else { f.x }, if top { f.y + f.h } else { f.y });
+        self.resizing = Some(a.clone());
+        self.snapshot();
+        self.drag = Some(Drag::Resize { idx, anchor, corner, press: p, moved: false });
+    }
+
+    /// Follows the pointer; `keep_ratio` (Shift) scales both ways alike.
+    pub fn resize_to(&mut self, p: P, keep_ratio: bool) {
+        let (Some(Drag::Resize { idx, anchor, corner, press, .. }), Some(orig)) = (self.drag, &self.resizing) else { return };
+        let to = (corner.0 + p.0 - press.0, corner.1 + p.1 - press.1);
+        // A side with no extent (a horizontal line's height) cannot be stretched.
+        let factor = |to: f64, from: f64, anchor: f64| if (from - anchor).abs() < 1.0 { None } else { Some((to - anchor) / (from - anchor)) };
+        let (fx, fy) = (factor(to.0, corner.0, anchor.0), factor(to.1, corner.1, anchor.1));
+        let uniform = keep_ratio || matches!(orig.shape, Shape::Text { .. } | Shape::Step { .. });
+        let (sx, sy) = match (fx, fy) {
+            (Some(x), Some(y)) if uniform => {
+                // The direction stretched more wins, sign kept per axis.
+                let k = x.abs().max(y.abs());
+                (k * x.signum(), k * y.signum())
+            }
+            (x, y) => (x.or(y.filter(|_| uniform)).unwrap_or(1.0), y.or(x.filter(|_| uniform)).unwrap_or(1.0)),
+        };
+        let scaled = orig.scaled(anchor, sx, sy);
+        if let Some(a) = self.annotations.get_mut(idx) {
+            *a = scaled;
+        }
+        if let Some(Drag::Resize { moved, .. }) = &mut self.drag {
+            *moved = true;
+        }
     }
 
     pub fn type_char(&mut self, s: &str) {
@@ -535,5 +588,47 @@ mod tests {
             e.end_draw();
         }
         assert_eq!(e.annotations.len(), 2);
+    }
+
+    #[test]
+    fn resize_from_the_grabbed_corner() {
+        let text = Text::load("sans-serif").unwrap();
+        let mut e = Editor::new(Rect::new(0.0, 0.0, 1000.0, 1000.0));
+        let accent = Color::rgb(1, 2, 3);
+        e.pick(Mode::Draw(Tool::Rect));
+        e.begin((100.0, 100.0), accent);
+        e.draw_to((200.0, 150.0), false);
+        e.end_draw();
+        e.pick(Mode::Resize);
+        // Grab near the bottom-right corner: the top-left stays.
+        e.begin_resize(0, (195.0, 145.0), &text);
+        e.resize_to((295.0, 245.0), false);
+        assert!(matches!(e.annotations[0].shape, Shape::Rect { a: (100.0, 100.0), b: (300.0, 250.0) }));
+        // Shift: proportional, the axis stretched more wins (x: 1x → 3x).
+        e.resize_to((395.0, 165.0), true);
+        assert!(matches!(e.annotations[0].shape, Shape::Rect { a: (100.0, 100.0), b: (400.0, 250.0) }));
+        e.end_move();
+        e.undo();
+        assert!(matches!(e.annotations[0].shape, Shape::Rect { b: (200.0, 150.0), .. }), "one undo step");
+
+        // Step numbers grow with their circle, from the grabbed corner.
+        e.pick(Mode::Draw(Tool::Step));
+        e.begin((500.0, 500.0), accent);
+        e.pick(Mode::Resize);
+        let r = e.annotations[1].size as f64;
+        e.begin_resize(1, (500.0 + r - 1.0, 500.0 + r - 1.0), &text);
+        e.resize_to((500.0 + 3.0 * r - 1.0, 500.0 + r - 1.0), false);
+        let a = &e.annotations[1];
+        assert_eq!(a.size as f64, 2.0 * r, "twice the width: twice the radius");
+        assert!(matches!(a.shape, Shape::Step { at, .. } if at == (500.0 + r, 500.0 + r)), "top-left corner kept");
+    }
+
+    #[test]
+    fn smart_eraser_has_no_size() {
+        let mut e = Editor::new(Rect::new(0.0, 0.0, 500.0, 500.0));
+        e.pick(Mode::Draw(Tool::Eraser));
+        assert_eq!(e.size_label(), None);
+        e.adjust_size(3.0);
+        assert_eq!(e.size(Tool::Eraser), Tool::Eraser.default_size());
     }
 }

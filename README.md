@@ -116,11 +116,13 @@ click the active tool again) and select the region:
 | Tool | Key | Wheel changes |
 |---|---|---|
 | Move shapes already drawn (dashed frame on hover) | V | — |
+| Resize shapes: drag from near a corner, the opposite one stays (Shift keeps proportions; text and step numbers grow with it) | Z | — |
 | Rectangle, Ellipse, Arrow, Line | R, E, A, L | stroke width |
 | Pen, Highlighter (hold Shift for a straight line) | P, H | width |
 | Text (click, type, Enter) | T | font size |
 | Step numbers (1, 2, 3…) | N | circle size |
 | Blur, Pixelate | B, X | strength / block size |
+| Smart eraser: a rectangle filled with the colour where the drag starts | I | — |
 
 Also on the toolbar: seven colours (the first is the theme accent), undo / redo (Ctrl+Z,
 Ctrl+Y or Ctrl+Shift+Z; moves are undone too) and close (Esc). Drag the six dots on the left to move it (only they move it). Right click
@@ -128,7 +130,7 @@ drops the shape being drawn. Tool keys match physical keys, so they work in any 
 
 Annotations are vector data in global coordinates: they work on a selection spanning
 monitors and are burnt into the capture at full resolution. Blur and pixelate read the original
-screenshot. `capture.editor = false` (or the switch in the settings) hides the toolbar.
+screenshot, and so does the smart eraser's colour. `capture.editor = false` (or the switch in the settings) hides the toolbar.
 
 ## Theme
 

@@ -20,7 +20,7 @@ use wayland_client::{
     protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface},
 };
 
-use super::editor::{Drag, Hit, MOVE_KEY, Mode, SELECT_KEY};
+use super::editor::{Drag, Hit, MOVE_KEY, Mode, RESIZE_KEY, SELECT_KEY};
 use super::{App, BTN_LEFT, BTN_RIGHT, CLICK_SLOP, Selection};
 use crate::annotate::Tool;
 use crate::geometry::Rect;
@@ -95,12 +95,13 @@ impl App {
                 match e.drag {
                     Some(Drag::Toolbar { grab }) => e.move_toolbar(grab, g, &outputs),
                     Some(Drag::Draw) => e.draw_to(g, self.mods.shift),
-                    // While dragging out a region the toolbar does not react.
                     Some(Drag::Shape { .. }) => e.move_to(g),
+                    Some(Drag::Resize { .. }) => e.resize_to(g, self.mods.shift),
                     // While dragging out a region the toolbar does not react.
                     None => {
                         e.hover = if selecting { None } else { e.hit(&tb, g) };
-                        e.hover_shape = if e.mode == Mode::Move && e.hover.is_none() { e.shape_at(g, &self.text) } else { None };
+                        let shapes = matches!(e.mode, Mode::Move | Mode::Resize) && e.hover.is_none();
+                        e.hover_shape = if shapes { e.shape_at(g, &self.text) } else { None };
                     }
                 }
                 false // selection still tracks the cursor
@@ -116,6 +117,7 @@ impl App {
                         Hit::Panel => {}
                         Hit::Select => e.pick(Mode::Select),
                         Hit::Move => e.pick(Mode::Move),
+                        Hit::Resize => e.pick(Mode::Resize),
                         Hit::Tool(t) => e.pick(Mode::Draw(t)),
                         Hit::Swatch(i) => {
                             e.swatch = i;
@@ -134,8 +136,24 @@ impl App {
                         e.begin_move(idx, g);
                     }
                     true
-                } else if e.tool().is_some() {
+                } else if e.mode == Mode::Resize {
+                    if let Some(idx) = e.shape_at(g, &self.text) {
+                        e.begin_resize(idx, g, &self.text);
+                    }
+                    true
+                } else if let Some(tool) = e.tool() {
                     e.begin(g, accent);
+                    // The smart eraser fills with the colour under the click.
+                    if tool == Tool::Eraser {
+                        let picked = pixel_at(&self.shot, g);
+                        match (picked, &mut e.drawing) {
+                            (Some(c), Some(a)) => a.color = c,
+                            _ => {
+                                e.drawing = None;
+                                e.drag = None;
+                            }
+                        }
+                    }
                     true
                 } else {
                     false
@@ -147,7 +165,7 @@ impl App {
                     true
                 }
                 Some(Drag::Toolbar { .. }) => true,
-                Some(d @ Drag::Shape { .. }) => {
+                Some(d @ (Drag::Shape { .. } | Drag::Resize { .. })) => {
                     e.drag = Some(d);
                     e.end_move();
                     true
@@ -179,11 +197,21 @@ impl App {
         let icon = match &self.editor {
             Some(e) => match (e.drag, e.hover, e.mode) {
                 (Some(Drag::Toolbar { .. } | Drag::Shape { .. }), _, _) => CursorIcon::Grabbing,
+                (Some(Drag::Resize { anchor, corner, .. }), _, _) => resize_cursor(anchor, corner),
                 (_, Some(Hit::Grip), _) => CursorIcon::Grab,
                 (_, Some(Hit::Panel), _) => CursorIcon::Default,
                 (_, Some(_), _) => CursorIcon::Pointer,
                 (_, None, Mode::Move) if e.hover_shape.is_some() => CursorIcon::Grab,
                 (_, None, Mode::Move) => CursorIcon::Default,
+                (_, None, Mode::Resize) => match (e.hover_shape.and_then(|i| e.annotations.get(i)), self.cursor) {
+                    (Some(a), Some(p)) => {
+                        let f = a.frame(&self.text);
+                        let (cx, cy) = (f.x + f.w / 2.0, f.y + f.h / 2.0);
+                        // The grabbed corner is the one nearest the pointer.
+                        resize_cursor((cx, cy), (if p.0 < cx { cx - 1.0 } else { cx + 1.0 }, if p.1 < cy { cy - 1.0 } else { cy + 1.0 }))
+                    }
+                    _ => CursorIcon::Default,
+                },
                 (_, None, Mode::Draw(Tool::Text)) => CursorIcon::Text,
                 _ => CursorIcon::Crosshair,
             },
@@ -222,6 +250,7 @@ impl App {
             Some('y') if ctrl => e.redo(),
             Some(SELECT_KEY) if !ctrl => e.pick(Mode::Select),
             Some(MOVE_KEY) if !ctrl => e.pick(Mode::Move),
+            Some(RESIZE_KEY) if !ctrl => e.pick(Mode::Resize),
             Some(l) if !ctrl => match Tool::ALL.iter().copied().find(|t| t.key() == l) {
                 Some(t) => e.pick(Mode::Draw(t)),
                 None => return false,
@@ -254,13 +283,8 @@ impl KeyboardHandler for App {
                 self.choose(rect);
             }
             (_, Some('c')) => {
-                if let Some((x, y)) = self.local_cursor(cursor_out) {
-                    let shot = &self.shot.outputs[self.surfaces[cursor_out].shot];
-                    let s = shot.scale();
-                    if let Some(p) = shot.image.pixel((x * s).floor() as i64, (y * s).floor() as i64) {
-                        let hex = crate::theme::Color::rgb(p[2], p[1], p[0]).hex();
-                        self.result = Some(Selection::Color(hex));
-                    }
+                if let Some(c) = self.cursor.and_then(|p| pixel_at(&self.shot, p)) {
+                    self.result = Some(Selection::Color(c.hex()));
                 }
             }
             (_, Some('m')) => {
@@ -281,18 +305,34 @@ impl KeyboardHandler for App {
     fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, m: Modifiers, _: RawModifiers, _: u32) {
         let shift_changed = m.shift != self.mods.shift;
         self.mods = m;
-        // Shift turns a freehand stroke straight (and back) without moving the pointer.
+        // Shift turns a freehand stroke straight (and back), or a resize proportional,
+        // without moving the pointer.
         if let (true, Some(c), Some(e)) = (shift_changed, self.cursor, self.editor.as_mut()) {
-            if matches!(e.drag, Some(Drag::Draw)) {
-                e.draw_to(c, m.shift);
-                self.redraw_all();
+            match e.drag {
+                Some(Drag::Draw) => e.draw_to(c, m.shift),
+                Some(Drag::Resize { .. }) => e.resize_to(c, m.shift),
+                _ => return,
             }
+            self.redraw_all();
         }
     }
 
     fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32, _: &[u32], _: &[Keysym]) {}
     fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {}
     fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
+}
+
+/// Colour of the frozen screen at a global point.
+fn pixel_at(shot: &crate::capture::Screenshot, p: (f64, f64)) -> Option<crate::theme::Color> {
+    let o = shot.outputs.iter().find(|o| o.logical.contains(p))?;
+    let s = o.scale();
+    let px = o.image.pixel(((p.0 - o.logical.x) * s).floor() as i64, ((p.1 - o.logical.y) * s).floor() as i64)?;
+    Some(crate::theme::Color::rgb(px[2], px[1], px[0]))
+}
+
+/// Diagonal resize cursor for dragging `corner` away from `anchor`.
+fn resize_cursor(anchor: (f64, f64), corner: (f64, f64)) -> CursorIcon {
+    if (corner.0 < anchor.0) == (corner.1 < anchor.1) { CursorIcon::NwseResize } else { CursorIcon::NeswResize }
 }
 
 /// The letter an overlay shortcut means, whatever the active layout. A Latin keysym is
