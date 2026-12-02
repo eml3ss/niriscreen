@@ -240,8 +240,13 @@ impl Editor {
         self.drag = Some(Drag::Toolbar { grab: (p.0 - tb.rect.x, p.1 - tb.rect.y) });
     }
 
-    pub fn move_toolbar(&mut self, grab: P, p: P) {
-        self.toolbar_at = Some(((p.0 - grab.0).round(), (p.1 - grab.1).round()));
+    /// Follows the pointer, kept whole on the monitor under the pointer.
+    pub fn move_toolbar(&mut self, grab: P, p: P, outputs: &[Rect]) {
+        let size = layout(0.0, 0.0).rect;
+        let out = outputs.iter().find(|o| o.contains(p)).or(outputs.first()).copied().unwrap_or(self.home);
+        let x = (p.0 - grab.0).clamp(out.x, (out.x + out.w - size.w).max(out.x));
+        let y = (p.1 - grab.1).clamp(out.y, (out.y + out.h - size.h).max(out.y));
+        self.toolbar_at = Some((x.round(), y.round()));
     }
 
     /// Starts an annotation with the current tool at `p` (steps and text are placed at once).
@@ -408,6 +413,21 @@ mod tests {
         assert_eq!(e.hit(&tb, (tb.rect.x + 2.0, tb.rect.y + 2.0)), Some(Hit::Panel));
         assert_eq!(tb.buttons[1].0, Hit::Select, "selection comes first after the grip");
         assert_eq!(tb.buttons[2].0, Hit::Move);
+    }
+
+    #[test]
+    fn toolbar_stays_on_the_monitor() {
+        let outputs = [Rect::new(0.0, 0.0, 1920.0, 1080.0), Rect::new(1920.0, 0.0, 1920.0, 1080.0)];
+        let mut e = Editor::new(outputs[0]);
+        let size = e.toolbar().rect;
+        e.move_toolbar((10.0, 10.0), (-300.0, -200.0), &outputs);
+        assert_eq!((e.toolbar().rect.x, e.toolbar().rect.y), (0.0, 0.0), "pulled back from beyond the top-left");
+        e.move_toolbar((10.0, 10.0), (1915.0, 1075.0), &outputs);
+        let r = e.toolbar().rect;
+        assert_eq!((r.x + r.w, r.y + r.h), (1920.0, 1080.0), "kept on the left monitor while the pointer is there");
+        e.move_toolbar((10.0, 10.0), (1930.0, 500.0), &outputs);
+        assert_eq!(e.toolbar().rect.x, 1920.0, "moves to the monitor under the pointer");
+        assert_eq!(e.toolbar().rect.w, size.w);
     }
 
     #[test]

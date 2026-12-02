@@ -23,6 +23,7 @@ use wayland_client::{
 use super::editor::{Drag, Hit, MOVE_KEY, Mode, SELECT_KEY};
 use super::{App, BTN_LEFT, BTN_RIGHT, CLICK_SLOP, Selection};
 use crate::annotate::Tool;
+use crate::geometry::Rect;
 
 impl PointerHandler for App {
     fn pointer_frame(&mut self, conn: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
@@ -85,13 +86,14 @@ impl App {
     fn toolbar_pointer(&mut self, kind: &PointerEventKind, g: (f64, f64)) -> bool {
         let accent = self.theme.accent;
         let selecting = self.drag.is_some();
+        let outputs: Vec<Rect> = (0..self.surfaces.len()).map(|i| self.output_rect(i)).collect();
         let Some(e) = self.editor.as_mut() else { return false };
         let tb = e.toolbar();
         match kind {
             PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
                 self.cursor = Some(g);
                 match e.drag {
-                    Some(Drag::Toolbar { grab }) => e.move_toolbar(grab, g),
+                    Some(Drag::Toolbar { grab }) => e.move_toolbar(grab, g, &outputs),
                     Some(Drag::Draw) => e.draw_to(g),
                     // While dragging out a region the toolbar does not react.
                     Some(Drag::Shape { .. }) => e.move_to(g),
@@ -233,6 +235,12 @@ impl App {
 impl KeyboardHandler for App {
     fn press_key(&mut self, conn: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, ev: KeyEvent) {
         let letter = latin_letter(&ev);
+        if self.stats.is_some() {
+            eprintln!(
+                "niriscreen: key {:?} raw {} letter {letter:?} ctrl {} shift {}",
+                ev.keysym, ev.raw_code, self.mods.ctrl, self.mods.shift
+            );
+        }
         if self.toolbar_key(&ev, letter) {
             self.update_cursor_icon(conn);
             self.redraw_all();

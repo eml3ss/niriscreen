@@ -763,7 +763,7 @@ fn tag(s: &Scene, text: String, r: Rect, area: Rect) -> Item {
     let t = s.theme;
     let size = t.font.size + 3.0;
     let (pw, ph) = pill_size_at(s, &text, size);
-    let (x, y) = place_pill(r, area, pw as f64, ph as f64, t.border_width as f64 + 5.0);
+    let (x, y) = place_pill(r, t.border_width.max(0.0) as f64, area, pw as f64, ph as f64, 6.0);
     Item::Label {
         text,
         x: x.round() as f32,
@@ -775,28 +775,60 @@ fn tag(s: &Scene, text: String, r: Rect, area: Rect) -> Item {
     }
 }
 
-/// Top-left for a `pw`×`ph` pill next to `r`, kept inside `area`.
-fn place_pill(r: Rect, area: Rect, pw: f64, ph: f64, gap: f64) -> (f64, f64) {
+/// Top-left for a `pw`×`ph` pill next to selection `r`, whose frame is drawn `border`
+/// pixels outside it; kept inside `area`.
+///
+/// Outside the selection the pill lines up with the frame's outer edge: its left edge
+/// (or its right edge, when there is no room to the right) above or below, its top (or
+/// bottom) edge at the sides. Inside, it sits `gap` from the frame's inner edge on both
+/// axes.
+fn place_pill(r: Rect, border: f64, area: Rect, pw: f64, ph: f64, gap: f64) -> (f64, f64) {
     let (ax0, ay0, ax1, ay1) = (area.x, area.y, area.x + area.w, area.y + area.h);
+    let fits_x = |x: f64| x >= ax0 && x + pw <= ax1;
+    let fits_y = |y: f64| y >= ay0 && y + ph <= ay1;
     let clamp_x = |x: f64| x.clamp(ax0, (ax1 - pw).max(ax0));
     let clamp_y = |y: f64| y.clamp(ay0, (ay1 - ph).max(ay0));
-    let above = r.y - gap - ph;
+    // Frame's outer edges.
+    let (fx0, fy0, fx1, fy1) = (r.x - border, r.y - border, r.x + r.w + border, r.y + r.h + border);
+    let along_x = || {
+        if fits_x(fx0) {
+            fx0
+        } else if fits_x(fx1 - pw) {
+            fx1 - pw
+        } else {
+            clamp_x(fx0)
+        }
+    };
+    let along_y = || {
+        if fits_y(fy0) {
+            fy0
+        } else if fits_y(fy1 - ph) {
+            fy1 - ph
+        } else {
+            clamp_y(fy0)
+        }
+    };
+
+    let above = fy0 - gap - ph;
     if above >= ay0 {
-        return (clamp_x(r.x), above);
+        return (along_x(), above);
     }
-    let below = r.y + r.h + gap;
+    let below = fy1 + gap;
     if below + ph <= ay1 {
-        return (clamp_x(r.x), below);
+        return (along_x(), below);
     }
-    let left = r.x - gap - pw;
+    let left = fx0 - gap - pw;
     if left >= ax0 {
-        return (left, clamp_y(r.y));
+        return (left, along_y());
     }
-    let right = r.x + r.w + gap;
+    let right = fx1 + gap;
     if right + pw <= ax1 {
-        return (right, clamp_y(r.y));
+        return (right, along_y());
     }
-    (clamp_x(r.x + gap), clamp_y(r.y + gap))
+    // Inside: the same gap from the frame's inner edge horizontally and vertically.
+    let x = if fits_x(r.x + gap) { r.x + gap } else { r.x + r.w - gap - pw };
+    let y = if fits_y(r.y + gap) { r.y + gap } else { r.y + r.h - gap - ph };
+    (clamp_x(x), clamp_y(y))
 }
 
 struct MagnifierLayout {
@@ -1265,14 +1297,23 @@ mod tests {
     #[test]
     fn size_pill_jumps_around_the_selection() {
         let area = Rect::new(0.0, 0.0, 1920.0, 1080.0);
-        let (pw, ph, gap) = (90.0, 28.0, 7.0);
-        let at = |r| place_pill(r, area, pw, ph, gap);
-        assert_eq!(at(Rect::new(300.0, 200.0, 400.0, 300.0)), (300.0, 200.0 - gap - ph), "above");
-        assert_eq!(at(Rect::new(300.0, 10.0, 400.0, 300.0)), (300.0, 310.0 + gap), "no room above: below");
-        assert_eq!(at(Rect::new(1880.0, 400.0, 30.0, 30.0)).0, 1920.0 - pw, "kept on the monitor");
-        assert_eq!(at(Rect::new(300.0, 0.0, 400.0, 1080.0)), (300.0 - gap - pw, 0.0), "full height: left");
-        assert_eq!(at(Rect::new(40.0, 0.0, 400.0, 1080.0)), (440.0 + gap, 0.0), "no room left: right");
-        assert_eq!(at(area), (gap, gap), "whole monitor: inside");
+        let (bw, pw, ph, gap) = (2.0, 90.0, 28.0, 6.0);
+        let at = |r| place_pill(r, bw, area, pw, ph, gap);
+        // Above, left edge on the frame's outer left edge.
+        assert_eq!(at(Rect::new(300.0, 200.0, 400.0, 300.0)), (298.0, 198.0 - gap - ph));
+        // Near the right edge: the pill's right edge on the frame's outer right edge.
+        let (x, _) = at(Rect::new(1860.0, 400.0, 40.0, 30.0));
+        assert_eq!(x + pw, 1902.0);
+        // No room above: below.
+        assert_eq!(at(Rect::new(300.0, 10.0, 400.0, 300.0)), (298.0, 312.0 + gap));
+        // Full height: left, top edge on the frame (clamped to the monitor).
+        assert_eq!(at(Rect::new(300.0, 0.0, 400.0, 1080.0)), (298.0 - gap - pw, 0.0));
+        // No room left either: right.
+        assert_eq!(at(Rect::new(40.0, 0.0, 400.0, 1080.0)), (442.0 + gap, 0.0));
+        // Whole monitor: inside, equal gaps from the frame on both axes.
+        let r = Rect::new(15.0, 17.0, 1890.0, 1045.0);
+        let (x, y) = at(r);
+        assert_eq!((x - r.x, y - r.y), (gap, gap));
     }
 
     /// `cargo test --release overlay_frame_time -- --ignored --nocapture`
