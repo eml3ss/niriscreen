@@ -706,10 +706,10 @@ fn icon(tg: &mut Target, hit: Hit, cx: f32, cy: f32, c: Color) {
             tg.stroke_path(seg(&[q(2.0, 9.0), q(8.0, 9.0)]), &p, &line);
         }
         Hit::Resize => {
-            // A corner bracket with a diagonal arrow out of it.
-            tg.stroke_path(seg(&[(-8.0, -1.0), (-8.0, 8.0), (1.0, 8.0)]), &p, &line);
-            tg.stroke_path(seg(&[(-4.0, 4.0), (7.0, -7.0)]), &p, &line);
-            tg.stroke_path(seg(&[(1.0, -7.0), (7.0, -7.0), (7.0, -1.0)]), &p, &line);
+            // Diagonal double arrow.
+            tg.stroke_path(seg(&[(-6.5, 6.5), (6.5, -6.5)]), &p, &line);
+            tg.stroke_path(seg(&[(0.5, -6.5), (6.5, -6.5), (6.5, -0.5)]), &p, &line);
+            tg.stroke_path(seg(&[(-6.5, 0.5), (-6.5, 6.5), (-0.5, 6.5)]), &p, &line);
         }
         Hit::Undo | Hit::Redo => {
             let m = if hit == Hit::Undo { 1.0 } else { -1.0 };
