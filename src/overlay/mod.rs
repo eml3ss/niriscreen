@@ -47,8 +47,8 @@ use text::Text;
 
 #[derive(Debug)]
 pub enum Selection {
-    /// Output-local logical rectangle.
-    Region { output: String, rect: Rect },
+    /// Rectangle in the global logical layout; may span several outputs.
+    Area(Rect),
     /// Colour picked with `C`, as #rrggbb.
     Color(String),
     Cancelled,
@@ -149,9 +149,10 @@ struct App {
     /// `NIRISCREEN_DEBUG=1`: committed frames and damaged area, printed once a second.
     stats: Option<Stats>,
 
-    /// (surface index, x, y)
-    cursor: Option<(usize, f64, f64)>,
-    drag: Option<(usize, f64, f64)>,
+    /// Pointer and drag start in global layout coordinates, so a selection can cross
+    /// from one output to the next.
+    cursor: Option<(f64, f64)>,
+    drag: Option<(f64, f64)>,
     result: Option<Selection>,
 }
 
@@ -311,25 +312,68 @@ impl App {
         }
     }
 
-    fn hover(&self, idx: usize) -> Option<&Window> {
-        let (ci, x, y) = self.cursor?;
-        if ci != idx || self.drag.is_some() {
-            return None;
-        }
-        let out = &self.surfaces[idx].output;
-        self.windows.iter().find(|w| &w.output == out && w.rect.contains((x, y)))
+    /// The output's rectangle in the global layout.
+    fn output_rect(&self, idx: usize) -> Rect {
+        let s = &self.surfaces[idx];
+        let o = &self.shot.outputs[s.shot].logical;
+        Rect::new(o.x, o.y, s.width as f64, s.height as f64)
     }
 
-    fn selection(&self, idx: usize) -> Option<Rect> {
-        let (di, sx, sy) = self.drag?;
-        let (ci, x, y) = self.cursor?;
-        if di != idx {
+    fn to_global(&self, idx: usize, x: f64, y: f64) -> (f64, f64) {
+        let o = self.output_rect(idx);
+        (o.x + x, o.y + y)
+    }
+
+    fn surface_at(&self, p: (f64, f64)) -> Option<usize> {
+        (0..self.surfaces.len()).find(|&i| self.output_rect(i).contains(p))
+    }
+
+    /// The cursor in this output's coordinates, if it is on this output.
+    fn local_cursor(&self, idx: usize) -> Option<(f64, f64)> {
+        let c = self.cursor?;
+        (self.surface_at(c) == Some(idx)).then(|| {
+            let o = self.output_rect(idx);
+            (c.0 - o.x, c.1 - o.y)
+        })
+    }
+
+    fn hover(&self, idx: usize) -> Option<&Window> {
+        if self.drag.is_some() {
             return None;
         }
-        // Cursor on another output while dragging: clamp to this one.
-        let s = &self.surfaces[idx];
-        let (x, y) = if ci == idx { (x, y) } else { (x.clamp(0.0, s.width as f64), y.clamp(0.0, s.height as f64)) };
-        Some(Rect::from_points((sx, sy), (x, y)))
+        let p = self.local_cursor(idx)?;
+        let out = &self.surfaces[idx].output;
+        self.windows.iter().find(|w| &w.output == out && w.rect.contains(p))
+    }
+
+    /// The drag selection in global coordinates, kept inside the captured outputs.
+    fn selection_global(&self) -> Option<Rect> {
+        let r = Rect::from_points(self.drag?, self.cursor?);
+        match self.shot.bounds() {
+            Some(b) => r.intersect(&b),
+            None => Some(r),
+        }
+    }
+
+    /// The selection in this output's coordinates. Not clipped: the parts beyond the
+    /// output fall outside the surface, so the border shows only on the real edges.
+    fn selection(&self, idx: usize) -> Option<Rect> {
+        let r = self.selection_global()?;
+        let o = self.output_rect(idx);
+        Some(Rect::new(r.x - o.x, r.y - o.y, r.w, r.h))
+    }
+
+    /// Where this output may place the selection's size label (its own coordinates): the
+    /// output holding the selection's top-left corner. Elsewhere it lands off-surface, so
+    /// the label appears once.
+    fn label_area(&self, idx: usize) -> Rect {
+        let o = self.output_rect(idx);
+        let home = self
+            .selection_global()
+            .and_then(|r| self.surface_at((r.x, r.y)).or_else(|| (0..self.surfaces.len()).find(|&i| self.output_rect(i).intersect(&r).is_some())))
+            .map(|i| self.output_rect(i))
+            .unwrap_or(o);
+        Rect::new(home.x - o.x, home.y - o.y, home.w, home.h)
     }
 
     /// Paints and commits one output if anything on it changed since the last frame.
@@ -354,8 +398,9 @@ impl App {
                 Backdrop::new(&self.shot.outputs[self.surfaces[idx].shot], w, h, &self.theme)
             }
         };
-        let cursor = self.cursor.filter(|c| c.0 == idx).map(|c| (c.1, c.2));
+        let cursor = self.local_cursor(idx);
         let selection = self.selection(idx);
+        let label_area = self.label_area(idx);
         let hover = self.hover(idx).cloned();
         let shot = self.shot.clone();
         let scene = Scene {
@@ -366,6 +411,7 @@ impl App {
             cursor,
             selection,
             hover: hover.as_ref(),
+            label_area,
             magnifier: self.magnifier,
         };
         let t0 = std::time::Instant::now();
@@ -446,17 +492,15 @@ impl App {
         }
     }
 
-    fn finish_click(&mut self, idx: usize, x: f64, y: f64) {
-        let out = self.surfaces[idx].output.clone();
-        let rect = match self.windows.iter().find(|w| w.output == out && w.rect.contains((x, y))) {
-            Some(w) => w.rect,
-            None => self.full(idx),
+    /// A click without dragging: the window under it, or the whole output.
+    fn finish_click(&mut self, p: (f64, f64)) {
+        let Some(idx) = self.surface_at(p) else { return };
+        let o = self.output_rect(idx);
+        let out = &self.surfaces[idx].output;
+        let rect = match self.windows.iter().find(|w| &w.output == out && w.rect.contains((p.0 - o.x, p.1 - o.y))) {
+            Some(w) => Rect::new(w.rect.x + o.x, w.rect.y + o.y, w.rect.w, w.rect.h),
+            None => o,
         };
-        self.result = Some(Selection::Region { output: out, rect });
-    }
-
-    fn full(&self, idx: usize) -> Rect {
-        let s = &self.surfaces[idx];
-        Rect::new(0.0, 0.0, s.width as f64, s.height as f64)
+        self.result = Some(Selection::Area(rect));
     }
 }

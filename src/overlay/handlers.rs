@@ -21,40 +21,43 @@ use wayland_client::{
 };
 
 use super::{App, BTN_LEFT, BTN_RIGHT, CLICK_SLOP, Selection};
-use crate::geometry::Rect;
 
 impl PointerHandler for App {
     fn pointer_frame(&mut self, conn: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
         for ev in events {
             let Some(idx) = self.surface_index(&ev.surface) else { continue };
             let (x, y) = ev.position;
+            // During a drag the compositor keeps sending events to the surface where it
+            // started, with coordinates beyond its edges: global coordinates handle that.
+            let g = self.to_global(idx, x, y);
             match ev.kind {
                 PointerEventKind::Enter { .. } => {
                     if let Some(p) = &self.pointer {
                         let _ = p.set_cursor(conn, CursorIcon::Crosshair);
                     }
-                    self.cursor = Some((idx, x, y));
+                    self.cursor = Some(g);
                 }
                 PointerEventKind::Leave { .. } => {
-                    if self.cursor.is_some_and(|c| c.0 == idx) && self.drag.is_none() {
+                    if self.drag.is_none() && self.cursor.and_then(|c| self.surface_at(c)) == Some(idx) {
                         self.cursor = None;
                     }
                 }
-                PointerEventKind::Motion { .. } => self.cursor = Some((idx, x, y)),
+                PointerEventKind::Motion { .. } => self.cursor = Some(g),
                 PointerEventKind::Press { button: BTN_LEFT, .. } => {
-                    self.cursor = Some((idx, x, y));
-                    self.drag = Some((idx, x, y));
+                    self.cursor = Some(g);
+                    self.drag = Some(g);
                 }
                 PointerEventKind::Release { button: BTN_LEFT, .. } => {
-                    let Some((di, sx, sy)) = self.drag else { continue };
-                    if (x - sx).hypot(y - sy) < CLICK_SLOP && di == idx {
+                    let Some(start) = self.drag else { continue };
+                    self.cursor = Some(g);
+                    if (g.0 - start.0).hypot(g.1 - start.1) < CLICK_SLOP {
                         self.drag = None;
-                        self.finish_click(idx, x, y);
-                    } else if let Some(rect) = self.selection(di) {
-                        let rect = rect.intersect(&self.full(di)).unwrap_or(rect);
+                        self.finish_click(g);
+                    } else {
+                        let rect = self.selection_global();
                         self.drag = None;
-                        if rect.w >= 1.0 && rect.h >= 1.0 {
-                            self.result = Some(Selection::Region { output: self.surfaces[di].output.clone(), rect });
+                        if let Some(rect) = rect.filter(|r| r.w >= 1.0 && r.h >= 1.0) {
+                            self.result = Some(Selection::Area(rect));
                         }
                     }
                 }
@@ -73,16 +76,16 @@ impl PointerHandler for App {
 
 impl KeyboardHandler for App {
     fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, ev: KeyEvent) {
-        let cursor_out = self.cursor.map(|c| c.0).unwrap_or(0);
+        let cursor_out = self.cursor.and_then(|c| self.surface_at(c)).unwrap_or(0);
         let letter = latin_letter(&ev);
         match (ev.keysym, letter) {
             (Keysym::Escape, _) => self.result = Some(Selection::Cancelled),
             (Keysym::Return | Keysym::KP_Enter, _) | (_, Some('f')) => {
-                let rect: Rect = self.full(cursor_out);
-                self.result = Some(Selection::Region { output: self.surfaces[cursor_out].output.clone(), rect });
+                self.result = Some(Selection::Area(self.output_rect(cursor_out)));
             }
             (_, Some('c')) => {
-                if let Some((idx, x, y)) = self.cursor {
+                if let Some((x, y)) = self.local_cursor(cursor_out) {
+                    let idx = cursor_out;
                     let shot = &self.shot.outputs[self.surfaces[idx].shot];
                     let s = shot.scale();
                     if let Some(p) = shot.image.pixel((x * s).floor() as i64, (y * s).floor() as i64) {

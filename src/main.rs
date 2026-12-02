@@ -166,9 +166,9 @@ fn capture_and_process(cfg: &Config, workflow: &str, kind: CaptureKind, tasks: &
             // The overlay draws its own cursor, so the frozen frame never includes one.
             let shot = Arc::new(Screenshot::capture(false)?);
             match overlay::select(shot.clone(), windows, &cfg.theme_path())? {
-                Selection::Region { output, rect } => {
-                    let img = shot.output(&output)?.crop_logical(rect)?;
-                    pipeline::save_last_region(&pipeline::LastRegion { output, rect })?;
+                Selection::Area(rect) => {
+                    let img = shot.crop_global(rect)?;
+                    pipeline::save_last_region(&pipeline::LastRegion { output: None, rect })?;
                     img
                 }
                 Selection::Color(hex) => {
@@ -201,7 +201,11 @@ fn capture_and_process(cfg: &Config, workflow: &str, kind: CaptureKind, tasks: &
         }
         CaptureKind::LastRegion => {
             let last = pipeline::load_last_region()?;
-            Screenshot::capture(show_cursor)?.output(&last.output)?.crop_logical(last.rect)?
+            let shot = Screenshot::capture(show_cursor)?;
+            match &last.output {
+                Some(o) => shot.output(o)?.crop_logical(last.rect)?,
+                None => shot.crop_global(last.rect)?,
+            }
         }
     };
 

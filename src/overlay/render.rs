@@ -150,6 +150,9 @@ pub struct Scene<'a> {
     pub cursor: Option<(f64, f64)>,
     pub selection: Option<Rect>,
     pub hover: Option<&'a Window>,
+    /// Where the selection's size label may go (this surface's coordinates; may be off
+    /// this surface when the selection starts on another output).
+    pub label_area: Rect,
     pub magnifier: bool,
 }
 
@@ -184,12 +187,12 @@ pub fn items(s: &Scene) -> Vec<Item> {
     if let Some(sel) = s.selection.filter(|r| r.w >= 1.0 && r.h >= 1.0) {
         out.push(Item::Selection(sel));
         let label = format!("{} × {}", (sel.w * scale).round(), (sel.h * scale).round());
-        out.push(tag(s, label, sel, w));
+        out.push(tag(s, label, sel, s.label_area));
     } else if let Some(win) = s.hover {
         out.push(Item::Hover(win.rect));
         let name = if win.title.is_empty() { win.app_id.as_str() } else { win.title.as_str() };
         let label = format!("{}  ·  {} × {}", ellipsize(name, 48), (win.rect.w * scale).round(), (win.rect.h * scale).round());
-        out.push(tag(s, label, win.rect, w));
+        out.push(tag(s, label, win.rect, Rect::new(0.0, 0.0, w as f64, h as f64)));
     }
 
     if let Some((cx, cy)) = s.cursor {
@@ -448,15 +451,18 @@ fn pill_size(s: &Scene, text: &str) -> (f32, f32) {
     (tw + size * 1.2, asc + desc + size * 0.6)
 }
 
-/// Label item just above `r` (or inside its top edge when there is no room above).
-fn tag(s: &Scene, text: String, r: Rect, surface_w: u32) -> Item {
+/// Label item just above `r` (or inside its top edge when there is no room above), kept
+/// within `area`.
+fn tag(s: &Scene, text: String, r: Rect, area: Rect) -> Item {
     let (pw, ph) = pill_size(s, &text);
     let gap = s.theme.border_width + 4.0;
-    let mut y = r.y as f32 - ph - gap;
-    if y < 0.0 {
-        y = r.y as f32 + gap;
+    let top = r.y.max(area.y) as f32;
+    let mut y = top - ph - gap;
+    if y < area.y as f32 {
+        y = top + gap;
     }
-    let x = (r.x as f32).clamp(0.0, (surface_w as f32 - pw).max(0.0));
+    let (ax, aw) = (area.x as f32, area.w as f32);
+    let x = (r.x as f32).clamp(ax, (ax + aw - pw).max(ax));
     Item::Label { text, x, y, bg: s.theme.accent, fg: s.theme.on_accent }
 }
 
@@ -592,6 +598,7 @@ mod tests {
             cursor: Some(c),
             selection: sel,
             hover: None,
+            label_area: Rect::new(0.0, 0.0, 1920.0, 1080.0),
             magnifier: true,
         };
         let frames = [
@@ -639,6 +646,37 @@ mod tests {
         }
     }
 
+    /// Right output of two side by side, selection dragged from the left one: the part on
+    /// this output is undimmed, the size label stays on the left output, and no border is
+    /// drawn along the seam.
+    #[test]
+    fn selection_across_outputs() {
+        let shot = shot();
+        let theme = Theme::default();
+        let text = Text::load("sans-serif").unwrap();
+        let backdrop = Backdrop::new(&shot, 1920, 1080, &theme);
+        let s = Scene {
+            theme: &theme,
+            text: &text,
+            backdrop: &backdrop,
+            shot: &shot,
+            cursor: Some((180.0, 150.0)),
+            selection: Some(Rect::new(-120.0, 100.0, 300.0, 50.0)), // starts 120 px into the left output
+            hover: None,
+            label_area: Rect::new(-1920.0, 0.0, 1920.0, 1080.0),
+            magnifier: false,
+        };
+        let its = items(&s);
+        let label = its.iter().find(|i| matches!(i, Item::Label { text, .. } if text.contains('×'))).unwrap();
+        assert!(bounds(&s, label).clip(1920, 1080).is_empty(), "label belongs to the other output");
+        let pm = full(&s, &its);
+        let px = |x: usize, y: usize| pm.data()[(y * 1920 + x) * 4..][..4].to_vec();
+        let bright = |x: usize, y: usize| shot.image.pixel(x as i64, y as i64).unwrap().to_vec();
+        assert_eq!(px(0, 125), bright(0, 125), "selected pixels at the seam are not covered by a border");
+        assert_eq!(px(100, 125), bright(100, 125));
+        assert_ne!(px(100, 300), bright(100, 300), "outside the selection stays dimmed");
+    }
+
     /// `cargo test --release overlay_frame_time -- --ignored --nocapture`
     #[test]
     #[ignore]
@@ -662,6 +700,7 @@ mod tests {
                     cursor: Some(c),
                     selection: dragging.then(|| Rect::from_points((300.0, 200.0), c)),
                     hover: None,
+                    label_area: Rect::new(0.0, 0.0, 1920.0, 1080.0),
                     magnifier: true,
                 };
                 let cur = items(&s);

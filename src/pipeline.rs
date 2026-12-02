@@ -192,7 +192,10 @@ pub fn read_history(limit: usize) -> Result<Vec<HistoryEntry>> {
 /// The region `last-region` repeats.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct LastRegion {
-    pub output: String,
+    /// Old format: `rect` is local to this output. New captures leave it out and store
+    /// `rect` in global layout coordinates (it may span outputs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
     pub rect: Rect,
 }
 

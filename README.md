@@ -2,7 +2,7 @@
 
 A ShareX-style screenshot tool for [niri](https://github.com/YaLTeR/niri), written in Rust. Prototype.
 
-- Region selection on a frozen frame, window snapping, magnifier with a colour picker
+- Region selection on a frozen frame, across monitors too; window snapping, magnifier with a colour picker
 - Hotkeys through niri's own binds, no keyboard grabbing of its own
 - PNG, JPEG XL, AVIF, WebP; save, clipboard, notifications, a custom command
 - JSON theme applied live, with inheritance for generated palettes
@@ -91,6 +91,12 @@ Strings sit next to the code as `tr!("…", "…")` pairs.
 Drag: region · click a window: window · click empty space / Enter / F: whole screen ·
 C: copy the colour under the cursor · M: magnifier · right click: drop the selection / quit · Esc: cancel.
 
+A selection can cross from one monitor to another. It lives in niri's global layout
+coordinates; each monitor draws its part (the border only on the real edges, the size label
+once), and the capture is stitched from every monitor it touches at full resolution. With
+different scales the largest one wins and the other pieces are resampled; areas no monitor
+covers (monitors of different heights) are transparent.
+
 ## Theme
 
 ```json
@@ -132,7 +138,6 @@ niriscreen binds sync --add-include
 ## Prototype limitations
 
 - With fractional scaling the overlay is drawn at logical resolution (may look soft), but the capture itself is always full resolution.
-- A selection can't span more than one monitor.
 - No editor (arrows, blur) yet: for now you can add a task like `{ command = "satty -f {path}" }`.
 
 ## License
