@@ -13,7 +13,7 @@ use niriscreen::overlay::{self, Selection};
 use niriscreen::theme::{self, Theme};
 use niriscreen::{desktop, i18n, icon, niri, paths, pipeline, tr, tray, trf};
 
-/// ShareX-style screenshot tool for niri.
+/// Screenshot tool for niri.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {

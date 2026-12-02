@@ -1,4 +1,4 @@
-//! `~/.config/niriscreen/config.toml`: workflows (ShareX-style "hotkey → capture → tasks")
+//! `~/.config/niriscreen/config.toml`: workflows ("hotkey → capture → tasks")
 //! and where things are saved. Keys are not grabbed by niriscreen itself: they live in the
 //! niri config, and `niriscreen binds sync` writes them there from the workflows below.
 

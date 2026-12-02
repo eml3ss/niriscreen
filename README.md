@@ -1,6 +1,6 @@
 # niriscreen
 
-A ShareX-style screenshot tool for [niri](https://github.com/YaLTeR/niri), written in Rust. Prototype.
+A screenshot tool for [niri](https://github.com/YaLTeR/niri), written in Rust.
 
 - Region selection on a frozen frame, across monitors too; window snapping, magnifier with a colour picker
 - Hotkeys through niri's own binds, no keyboard grabbing of its own
@@ -30,7 +30,7 @@ niri (keys) ──spawn──▶ niriscreen run <workflow>
                        + history.jsonl, last-region.json
 ```
 
-- **Processes.** Every key press starts its own `niriscreen run …`: first the frozen frame, then the selection overlay on top of it (as in ShareX), then the tasks. The only resident process is the tray (`niriscreen tray`, ~14 MB, no GTK). The settings window is a separate binary, `niriscreen-settings`, built on GTK4 + libadwaita: the tray launches it on click, and the process exits as soon as the window is closed. The core lives in a library (`src/lib.rs`) shared by both binaries; only `niriscreen-settings` links GTK.
+- **Processes.** Every key press starts its own `niriscreen run …`: first the frozen frame, then the selection overlay on top of it, then the tasks. The only resident process is the tray (`niriscreen tray`, ~14 MB, no GTK). The settings window is a separate binary, `niriscreen-settings`, built on GTK4 + libadwaita: the tray launches it on click, and the process exits as soon as the window is closed. The core lives in a library (`src/lib.rs`) shared by both binaries; only `niriscreen-settings` links GTK.
 - **Keys live in niri.** niriscreen grabs nothing itself. `binds` reads the niri config starting from `config.kdl` and follows every `include`, so it works the same with a config split into many files (as on CachyOS) and with a single `config.kdl`. `binds sync` writes `~/.config/niri/niriscreen.kdl` from the workflows and appends one `include` line to the end of `config.kdl`, once. The change is transactional: if the niri config already has errors, nothing is touched, and if `niri validate` rejects the result (for example, a niri too old to know `include`), the previous files are restored. Keys niri already uses (Print, Ctrl+Print and Alt+Print in the stock config) are skipped. With `override_conflicts = true` they are bound anyway: our file is included last and wins, while the other binds stay untouched.
 - **Keyboard layout doesn't matter.** The C, F and M keys in the overlay and key recording in the settings take the letter from the Latin keysym, and for Russian and other non-Latin layouts from the physical key, the same way niri does.
 - **Smooth at high refresh rates.** The overlay is a list of items (crosshair, magnifier, selection, labels) over a static backdrop. Each frame repaints only the items that changed, reuses 2–3 shm buffers and reports just those areas as damage, so the compositor uploads a few percent of the surface instead of a fresh 8 MB buffer per frame. Measured on a 280 Hz monitor: ~265 frames/s while moving, 0.3–0.4 ms of painting per frame. A test checks that partial repaints are pixel-identical to full ones. `NIRISCREEN_DEBUG=1` prints frames/s, damaged area and paint time once a second.
@@ -170,7 +170,7 @@ niriscreen init            # config files, app icon and launcher entry
 niriscreen binds sync --add-include
 ```
 
-## Prototype limitations
+## Known limitations
 
 - With fractional scaling the overlay is drawn at logical resolution (may look soft), but the capture itself is always full resolution.
 - No editor (arrows, blur) yet: for now you can add a task like `{ command = "satty -f {path}" }`.

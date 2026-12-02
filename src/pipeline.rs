@@ -1,4 +1,4 @@
-//! After-capture tasks (ShareX's "after capture" list), run in order.
+//! After-capture tasks, run in order.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};

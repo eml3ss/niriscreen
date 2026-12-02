@@ -1,7 +1,7 @@
 //! Frozen screen contents.
 //!
 //! All outputs are grabbed up front (wlr-screencopy), before any overlay is shown, so the
-//! overlay draws on a still image like ShareX does and never captures itself.
+//! overlay draws on a still image and never captures itself.
 
 pub mod screencopy;
 

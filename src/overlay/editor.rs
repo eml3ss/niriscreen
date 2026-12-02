@@ -1,4 +1,4 @@
-//! The drawing toolbar, shown as soon as the overlay opens (ShareX-style).
+//! The drawing toolbar, shown as soon as the overlay opens.
 //!
 //! The first tool is region selection: dragging a region captures it right away, with
 //! everything drawn so far. Move drags shapes already drawn; the other tools draw on the

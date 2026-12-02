@@ -66,7 +66,7 @@ impl PointerHandler for App {
                         }
                     }
                 }
-                // Right click: drop the current drag, or quit when there is none (as in ShareX).
+                // Right click: drop the current drag, or quit when there is none.
                 PointerEventKind::Press { button: BTN_RIGHT, .. } => {
                     if self.drag.take().is_none() {
                         self.result = Some(Selection::Cancelled);

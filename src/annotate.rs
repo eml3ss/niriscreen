@@ -1,4 +1,4 @@
-//! Annotations (ShareX-style editing): shapes, text, step numbers, blur and pixelate.
+//! Annotations: shapes, text, step numbers, blur and pixelate.
 //!
 //! Annotations are vector data in the overlay's coordinates. The same painter draws them
 //! live on the overlay (logical pixels, damage-tracked regions) and into the final capture
