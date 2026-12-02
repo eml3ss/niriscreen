@@ -42,6 +42,9 @@ pub struct CaptureConfig {
     /// Show the drawing toolbar on the region-selection screen (arrows, text, blur,
     /// pixelate…). Selecting a region captures it with whatever was drawn.
     pub editor: bool,
+    /// Highlight the window under the cursor while selecting; a click captures that
+    /// window. Off: no highlight, a click captures the whole monitor.
+    pub window_snap: bool,
     /// Tasks for `niriscreen capture <kind>` (workflows set their own).
     pub default_tasks: Vec<Task>,
 }
@@ -191,6 +194,7 @@ impl Default for CaptureConfig {
             quality: 90,
             show_cursor: false,
             editor: true,
+            window_snap: true,
             default_tasks: default_tasks(),
         }
     }
@@ -290,6 +294,7 @@ format = "png"           # png | jxl | avif | webp
 quality = 90             # 1-100 for jxl/avif/webp; 100 = lossless
 show_cursor = false
 editor = true            # drawing toolbar on the selection screen (arrows, text, blur…)
+window_snap = true       # highlight the window under the cursor; a click captures it
 default_tasks = ["save", "clipboard", "notify"]
 
 [niri]

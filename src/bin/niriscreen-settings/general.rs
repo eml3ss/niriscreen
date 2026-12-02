@@ -162,6 +162,16 @@ fn saving(ctx: &CtxRef) -> adw::PreferencesGroup {
     ));
     group.add(&switch(
         ctx,
+        tr!("Подсветка окна под курсором", "Highlight the window under the cursor"),
+        tr!(
+            "Клик по окну снимает его. Без подсветки клик снимает весь монитор",
+            "A click captures that window. Without it a click captures the whole monitor"
+        ),
+        ctx.cfg.borrow().capture.window_snap,
+        |cfg, v| cfg.capture.window_snap = v,
+    ));
+    group.add(&switch(
+        ctx,
         tr!("Курсор на снимке", "Include the cursor"),
         tr!("Для экрана, окна и всех мониторов", "For screen, window and all-monitors captures"),
         ctx.cfg.borrow().capture.show_cursor,

@@ -90,6 +90,8 @@ Strings sit next to the code as `tr!("…", "…")` pairs.
 
 Drag: region · click a window: window · click empty space / Enter / F: whole screen ·
 C: copy the colour under the cursor · M: magnifier · right click: drop the selection / quit · Esc: cancel.
+`capture.window_snap = false` (or the switch in the settings) turns off the window highlight;
+a click then captures the whole monitor.
 
 The size pill sits above the selection; with no room there, below it, then to its left or
 right; it goes inside the selection only when the monitor has no room around it at all.

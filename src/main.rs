@@ -159,10 +159,14 @@ fn capture_and_process(cfg: &Config, workflow: &str, kind: CaptureKind, tasks: &
     let image = match kind {
         CaptureKind::Region => {
             // Window list first: hovering a window in the overlay snaps to it.
-            let windows = niri::ipc::visible_windows().unwrap_or_else(|e| {
-                eprintln!("niriscreen: no window snapping: {e:#}");
-                Vec::new()
-            });
+            let windows = if cfg.capture.window_snap {
+                niri::ipc::visible_windows().unwrap_or_else(|e| {
+                    eprintln!("niriscreen: no window snapping: {e:#}");
+                    Vec::new()
+                })
+            } else {
+                Vec::new() // no highlight; a click then takes the whole monitor
+            };
             // The overlay draws its own cursor, so the frozen frame never includes one.
             let shot = Arc::new(Screenshot::capture(false)?);
             // The drawing toolbar starts on the focused output.
