@@ -137,6 +137,24 @@ fn notify(thumb: &Path, saved: Option<&Path>, image: &Image) -> Result<()> {
             trf!("{}×{} · в буфере обмена", "{}×{} · in the clipboard", image.width, image.height),
         ),
     };
+    // A saved file gets Open / Show in folder buttons. Answering them needs a process
+    // that waits for the click, so a detached `niriscreen notify` sends that one.
+    if let Some(file) = saved {
+        let waiter = Command::new(crate::tray::main_exe())
+            .arg("notify")
+            .arg("--icon")
+            .arg(thumb)
+            .arg("--file")
+            .arg(file)
+            .args(["--", title, &body])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        if waiter.is_ok() {
+            return Ok(());
+        }
+    }
     Command::new("notify-send")
         .args(["-a", "niriscreen", "-i"])
         .arg(thumb)
@@ -144,6 +162,73 @@ fn notify(thumb: &Path, saved: Option<&Path>, image: &Image) -> Result<()> {
         .spawn()
         .context("running notify-send")?;
     Ok(())
+}
+
+/// Shows a notification for a saved `file` with Open / Show in folder buttons and does
+/// what the click asks (waits until the notification is closed).
+pub fn notify_saved(icon: &Path, file: &Path, title: &str, body: &str) -> Result<()> {
+    let out = Command::new("notify-send")
+        .args(["-a", "niriscreen", "-i"])
+        .arg(icon)
+        .arg(format!("--action=open={}", tr!("Открыть", "Open")))
+        .arg(format!("--action=folder={}", tr!("Показать в папке", "Show in folder")))
+        .args([title, body])
+        .stdin(Stdio::null())
+        .output()
+        .context("running notify-send")?;
+    match String::from_utf8_lossy(&out.stdout).trim() {
+        "open" => {
+            Command::new("xdg-open").arg(file).spawn().context("running xdg-open")?;
+        }
+        "folder" => show_in_folder(file)?,
+        _ => {} // closed or expired
+    }
+    Ok(())
+}
+
+/// Opens the file manager at `file` with it selected (FileManager1 over D-Bus), or just
+/// its folder when no file manager offers that.
+fn show_in_folder(file: &Path) -> Result<()> {
+    let selected = Command::new("gdbus")
+        .args(["call", "--session", "--dest", "org.freedesktop.FileManager1"])
+        .args(["--object-path", "/org/freedesktop/FileManager1"])
+        .args(["--method", "org.freedesktop.FileManager1.ShowItems"])
+        .arg(format!("['{}']", file_uri(file)))
+        .arg("")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !selected {
+        let dir = file.parent().unwrap_or(Path::new("/"));
+        Command::new("xdg-open").arg(dir).spawn().context("running xdg-open")?;
+    }
+    Ok(())
+}
+
+/// `file://` URI of an absolute path, percent-encoded (safe inside a GVariant string).
+fn file_uri(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let mut uri = String::from("file://");
+    for &b in path.as_os_str().as_bytes() {
+        if b.is_ascii_alphanumeric() || b"/-._~".contains(&b) {
+            uri.push(b as char);
+        } else {
+            uri.push_str(&format!("%{b:02X}"));
+        }
+    }
+    uri
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_uris_are_escaped() {
+        assert_eq!(file_uri(Path::new("/home/u/Pictures/a b'c.png")), "file:///home/u/Pictures/a%20b%27c.png");
+        assert_eq!(file_uri(Path::new("/tmp/Снимок.png")), "file:///tmp/%D0%A1%D0%BD%D0%B8%D0%BC%D0%BE%D0%BA.png");
+    }
 }
 
 fn run_command(command: &str, path: &Path) -> Result<()> {

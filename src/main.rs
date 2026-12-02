@@ -61,6 +61,17 @@ enum Cmd {
         #[arg(short, default_value_t = 10)]
         n: usize,
     },
+    /// Notification for a saved capture with Open / Show in folder buttons (internal:
+    /// stays until the notification is closed, to act on the click).
+    #[command(hide = true)]
+    Notify {
+        #[arg(long)]
+        icon: PathBuf,
+        #[arg(long)]
+        file: PathBuf,
+        title: String,
+        body: String,
+    },
     /// Write default config.toml and theme.json, install the icon and launcher entry.
     Init {
         /// Overwrite existing files.
@@ -133,6 +144,7 @@ fn real_main(cli: Cli) -> Result<()> {
                 tray::start_detached()
             }
         }
+        Cmd::Notify { icon, file, title, body } => pipeline::notify_saved(&icon, &file, &title, &body),
         Cmd::Settings => {
             let exe = tray::settings_exe();
             let status = Command::new(&exe).status().with_context(|| format!("{}", exe.display()))?;
