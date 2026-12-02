@@ -28,6 +28,8 @@ pub enum Hit {
     Resize,
     Tool(Tool),
     Swatch(usize),
+    /// Put the pointer into the capture (or not).
+    Cursor,
     Undo,
     Redo,
     Close,
@@ -39,6 +41,8 @@ pub const SELECT_KEY: char = 's';
 pub const MOVE_KEY: char = 'v';
 /// Shortcut of the resize tool (Ctrl+Z stays undo).
 pub const RESIZE_KEY: char = 'z';
+/// Shortcut of the cursor toggle.
+pub const CURSOR_KEY: char = 'k';
 
 /// What the left button does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +63,7 @@ impl Hit {
             Hit::Resize => tr!("Размер фигур (Z)", "Resize shapes (Z)").into(),
             Hit::Tool(t) => format!("{} ({})", t.label(), t.key().to_ascii_uppercase()),
             Hit::Swatch(_) => tr!("Цвет", "Colour").into(),
+            Hit::Cursor => tr!("Курсор на снимке (K)", "Cursor in the screenshot (K)").into(),
             Hit::Undo => tr!("Отменить (Ctrl+Z)", "Undo (Ctrl+Z)").into(),
             Hit::Redo => tr!("Повторить (Ctrl+Y)", "Redo (Ctrl+Y)").into(),
             Hit::Close => tr!("Закрыть (Esc)", "Close (Esc)").into(),
@@ -141,7 +146,7 @@ fn layout(x: f64, y: f64) -> Toolbar {
         cx += SWATCH + GAP;
     }
     sep(&mut cx, &mut seps);
-    for h in [Hit::Undo, Hit::Redo, Hit::Close] {
+    for h in [Hit::Cursor, Hit::Undo, Hit::Redo, Hit::Close] {
         buttons.push((h, Rect::new(cx, top, BTN, BTN)));
         cx += BTN + GAP;
     }

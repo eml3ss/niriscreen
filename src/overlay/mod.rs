@@ -54,7 +54,8 @@ use crate::text::Text;
 pub enum Selection {
     /// Rectangle in the global logical layout (may span several outputs), with whatever
     /// was drawn with the toolbar (same coordinates).
-    Area { rect: Rect, annotations: Vec<Annotation> },
+    /// `cursor`: whether the capture should be the one with the pointer in it.
+    Area { rect: Rect, annotations: Vec<Annotation>, cursor: bool },
     /// Colour picked with `C`, as #rrggbb.
     Color(String),
     Cancelled,
@@ -141,7 +142,12 @@ struct App {
     keyboard: Option<wl_keyboard::WlKeyboard>,
     qh: QueueHandle<App>,
 
+    /// The screenshot shown (and blurred, sampled…): `plain` or `with_cursor`.
     shot: Arc<Screenshot>,
+    plain: Arc<Screenshot>,
+    /// The same moment with the pointer drawn in, when the toolbar can switch to it.
+    with_cursor: Option<Arc<Screenshot>>,
+    show_cursor: bool,
     windows: Vec<Window>,
     theme: Theme,
     theme_path: PathBuf,
@@ -170,7 +176,18 @@ struct App {
 
 /// Shows the overlay. `toolbar_on`: the output (by name) whose top the drawing toolbar
 /// starts on; None hides the toolbar.
-pub fn select(shot: Arc<Screenshot>, windows: Vec<Window>, theme_path: &Path, toolbar_on: Option<Option<String>>) -> Result<Selection> {
+///
+/// `with_cursor` is the same capture with the pointer in it; `show_cursor` says which one
+/// the overlay starts with (the toolbar switches between them).
+pub fn select(
+    shot: Arc<Screenshot>,
+    with_cursor: Option<Arc<Screenshot>>,
+    show_cursor: bool,
+    windows: Vec<Window>,
+    theme_path: &Path,
+    toolbar_on: Option<Option<String>>,
+) -> Result<Selection> {
+    let show_cursor = show_cursor && with_cursor.is_some();
     let theme = Theme::load(theme_path).unwrap_or_else(|e| {
         eprintln!("niriscreen: {e:#}; using the default theme");
         Theme::default()
@@ -196,7 +213,10 @@ pub fn select(shot: Arc<Screenshot>, windows: Vec<Window>, theme_path: &Path, to
         pointer: None,
         keyboard: None,
         qh: qh.clone(),
-        shot,
+        shot: if show_cursor { with_cursor.clone().unwrap_or_else(|| shot.clone()) } else { shot.clone() },
+        plain: shot,
+        with_cursor,
+        show_cursor,
         windows,
         theme,
         theme_path: theme_path.to_path_buf(),
@@ -524,6 +544,22 @@ impl App {
         }
     }
 
+    /// Shows (and will capture) the screenshot with or without the pointer.
+    fn set_show_cursor(&mut self, on: bool) {
+        let Some(with) = &self.with_cursor else { return };
+        self.show_cursor = on;
+        self.shot = if on { with.clone() } else { self.plain.clone() };
+        for s in &mut self.surfaces {
+            s.backdrop = None; // rebuilt from the other screenshot, fully repainted
+        }
+        self.fx = FxCache::default(); // blur and pixelate read the screenshot
+        self.redraw_all();
+    }
+
+    pub(crate) fn toggle_cursor(&mut self) {
+        self.set_show_cursor(!self.show_cursor);
+    }
+
     /// Edit mode as seen by output `idx` (its coordinates).
     fn edit_view(&self, idx: usize) -> Option<EditView> {
         let e = self.editor.as_ref()?;
@@ -557,6 +593,7 @@ impl App {
                 swatches,
                 can_undo: e.can_undo(),
                 can_redo: e.can_redo(),
+                cursor: self.with_cursor.is_some().then_some(self.show_cursor),
             },
             hint,
             outline: match (e.mode, e.drag) {
@@ -576,7 +613,7 @@ impl App {
     /// A region was chosen: capture it, with everything drawn on it.
     fn choose(&mut self, rect: Rect) {
         let annotations = self.editor.as_mut().map(Editor::take_annotations).unwrap_or_default();
-        self.result = Some(Selection::Area { rect, annotations });
+        self.result = Some(Selection::Area { rect, annotations, cursor: self.show_cursor });
     }
 
     /// A click without dragging: the window under it, or the whole output.

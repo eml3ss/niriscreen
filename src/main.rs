@@ -168,12 +168,23 @@ fn capture_and_process(cfg: &Config, workflow: &str, kind: CaptureKind, tasks: &
             } else {
                 Vec::new() // no highlight; a click then takes the whole monitor
             };
-            // The overlay draws its own cursor, so the frozen frame never includes one.
-            let shot = Arc::new(Screenshot::capture(false)?);
+            // With the toolbar the cursor can be switched on and off in the overlay, so the
+            // screen is grabbed both ways at once; without it, the way the config says.
+            let (plain, with_cursor) = if cfg.capture.editor {
+                let (plain, with) = Screenshot::capture_both()?;
+                (Arc::new(plain), Some(Arc::new(with)))
+            } else {
+                (Arc::new(Screenshot::capture(show_cursor)?), None)
+            };
             // The drawing toolbar starts on the focused output.
             let toolbar_on = cfg.capture.editor.then(|| niri::ipc::focused_output().ok());
-            match overlay::select(shot.clone(), windows, &cfg.theme_path(), toolbar_on)? {
-                Selection::Area { rect, annotations } => {
+            let theme_path = cfg.theme_path();
+            match overlay::select(plain.clone(), with_cursor.clone(), show_cursor, windows, &theme_path, toolbar_on)? {
+                Selection::Area { rect, annotations, cursor } => {
+                    let shot = match with_cursor {
+                        Some(with) if cursor => with,
+                        _ => plain,
+                    };
                     let img = if annotations.is_empty() {
                         shot.crop_global(rect)?
                     } else {

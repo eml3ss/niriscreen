@@ -9,8 +9,7 @@ use smithay_client_toolkit::{
     shm::{Shm, ShmHandler, raw::RawPool},
 };
 use wayland_client::{
-    Proxy,
-    Connection, Dispatch, QueueHandle, WEnum,
+    Connection, Dispatch, Proxy, QueueHandle, WEnum,
     globals::registry_queue_init,
     protocol::{wl_buffer, wl_output, wl_shm},
 };
@@ -39,6 +38,8 @@ enum JobState {
 }
 
 struct Job {
+    /// Which of the requested variants (cursor or not) this frame belongs to.
+    variant: usize,
     name: String,
     logical: Rect,
     frame: ZwlrScreencopyFrameV1,
@@ -57,13 +58,18 @@ struct State {
 }
 
 pub fn capture_all(show_cursor: bool) -> Result<Screenshot> {
+    Ok(capture_variants(&[show_cursor])?.remove(0))
+}
+
+/// Every output once per entry of `cursor` (with the pointer drawn in, or not), all
+/// requested together so they show the same moment.
+pub fn capture_variants(cursor: &[bool]) -> Result<Vec<Screenshot>> {
     let conn = Connection::connect_to_env().context("connecting to Wayland")?;
     let (globals, mut queue) = registry_queue_init::<State>(&conn)?;
     let qh = queue.handle();
 
-    let manager: ZwlrScreencopyManagerV1 = globals
-        .bind(&qh, 1..=3, ())
-        .context("compositor has no zwlr_screencopy_manager_v1")?;
+    let manager: ZwlrScreencopyManagerV1 =
+        globals.bind(&qh, 1..=3, ()).context("compositor has no zwlr_screencopy_manager_v1")?;
     let mut state = State {
         registry: RegistryState::new(&globals),
         outputs: OutputState::new(&globals, &qh),
@@ -74,21 +80,24 @@ pub fn capture_all(show_cursor: bool) -> Result<Screenshot> {
     queue.roundtrip(&mut state)?;
     queue.roundtrip(&mut state)?;
 
-    for output in state.outputs.outputs().collect::<Vec<_>>() {
-        let Some(info) = state.outputs.info(&output) else { continue };
-        let (Some(pos), Some(size)) = (info.logical_position, info.logical_size) else { continue };
-        let idx = state.jobs.len();
-        let frame = manager.capture_output(show_cursor as i32, &output, &qh, idx);
-        state.jobs.push(Job {
-            name: info.name.clone().unwrap_or_else(|| format!("output-{idx}")),
-            logical: Rect::new(pos.0 as f64, pos.1 as f64, size.0 as f64, size.1 as f64),
-            frame,
-            info: BufferInfo::default(),
-            pool: None,
-            buffer: None,
-            y_invert: false,
-            state: JobState::Waiting,
-        });
+    for (variant, &with_cursor) in cursor.iter().enumerate() {
+        for output in state.outputs.outputs().collect::<Vec<_>>() {
+            let Some(info) = state.outputs.info(&output) else { continue };
+            let (Some(pos), Some(size)) = (info.logical_position, info.logical_size) else { continue };
+            let idx = state.jobs.len();
+            let frame = manager.capture_output(with_cursor as i32, &output, &qh, idx);
+            state.jobs.push(Job {
+                variant,
+                name: info.name.clone().unwrap_or_else(|| format!("output-{idx}")),
+                logical: Rect::new(pos.0 as f64, pos.1 as f64, size.0 as f64, size.1 as f64),
+                frame,
+                info: BufferInfo::default(),
+                pool: None,
+                buffer: None,
+                y_invert: false,
+                state: JobState::Waiting,
+            });
+        }
     }
     if state.jobs.is_empty() {
         bail!("no outputs to capture");
@@ -98,7 +107,7 @@ pub fn capture_all(show_cursor: bool) -> Result<Screenshot> {
         queue.blocking_dispatch(&mut state)?;
     }
 
-    let mut outputs = Vec::new();
+    let mut shots: Vec<Screenshot> = cursor.iter().map(|_| Screenshot { outputs: Vec::new() }).collect();
     for mut job in state.jobs {
         if job.state != JobState::Done {
             bail!("screencopy failed for {}", job.name);
@@ -108,9 +117,9 @@ pub fn capture_all(show_cursor: bool) -> Result<Screenshot> {
         if let Some(b) = job.buffer.take() {
             b.destroy();
         }
-        outputs.push(OutputShot { name: job.name, logical: job.logical, image });
+        shots[job.variant].outputs.push(OutputShot { name: job.name, logical: job.logical, image });
     }
-    Ok(Screenshot { outputs })
+    Ok(shots)
 }
 
 /// shm contents → BGRA, honouring y-invert.
@@ -157,8 +166,15 @@ impl State {
                 return;
             }
         };
-        let buffer =
-            pool.create_buffer(0, job.info.width as i32, job.info.height as i32, job.info.stride as i32, format, (), qh);
+        let buffer = pool.create_buffer(
+            0,
+            job.info.width as i32,
+            job.info.height as i32,
+            job.info.stride as i32,
+            format,
+            (),
+            qh,
+        );
         job.frame.copy(&buffer);
         job.pool = Some(pool);
         job.buffer = Some(buffer);
@@ -183,7 +199,10 @@ impl Dispatch<ZwlrScreencopyFrameV1, usize> for State {
                 let job = &mut state.jobs[idx];
                 let usable = matches!(
                     format,
-                    wl_shm::Format::Argb8888 | wl_shm::Format::Xrgb8888 | wl_shm::Format::Abgr8888 | wl_shm::Format::Xbgr8888
+                    wl_shm::Format::Argb8888
+                        | wl_shm::Format::Xrgb8888
+                        | wl_shm::Format::Abgr8888
+                        | wl_shm::Format::Xbgr8888
                 );
                 if usable && job.info.format.is_none() {
                     job.info = BufferInfo { format: Some(format), width, height, stride };
@@ -205,11 +224,27 @@ impl Dispatch<ZwlrScreencopyFrameV1, usize> for State {
 }
 
 impl Dispatch<ZwlrScreencopyManagerV1, ()> for State {
-    fn event(_: &mut Self, _: &ZwlrScreencopyManagerV1, _: <ZwlrScreencopyManagerV1 as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+    fn event(
+        _: &mut Self,
+        _: &ZwlrScreencopyManagerV1,
+        _: <ZwlrScreencopyManagerV1 as Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
 }
 
 impl Dispatch<wl_buffer::WlBuffer, ()> for State {
-    fn event(_: &mut Self, _: &wl_buffer::WlBuffer, _: wl_buffer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+    fn event(
+        _: &mut Self,
+        _: &wl_buffer::WlBuffer,
+        _: wl_buffer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
 }
 
 impl ShmHandler for State {

@@ -118,6 +118,12 @@ pub struct Screenshot {
 }
 
 impl Screenshot {
+    pub fn capture_both() -> Result<(Screenshot, Screenshot)> {
+        let mut v = screencopy::capture_variants(&[false, true])?;
+        let with = v.pop().context("no capture")?;
+        Ok((v.pop().context("no capture")?, with))
+    }
+
     pub fn capture(show_cursor: bool) -> Result<Screenshot> {
         screencopy::capture_all(show_cursor)
     }

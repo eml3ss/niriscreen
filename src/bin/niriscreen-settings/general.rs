@@ -173,7 +173,10 @@ fn saving(ctx: &CtxRef) -> adw::PreferencesGroup {
     group.add(&switch(
         ctx,
         tr!("Курсор на снимке", "Include the cursor"),
-        tr!("Для экрана, окна и всех мониторов", "For screen, window and all-monitors captures"),
+        tr!(
+            "Для всех снимков; при выделении области переключается кнопкой на панели (K)",
+            "For every capture; when selecting a region the toolbar button (K) switches it"
+        ),
         ctx.cfg.borrow().capture.show_cursor,
         |cfg, v| cfg.capture.show_cursor = v,
     ));

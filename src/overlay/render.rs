@@ -207,6 +207,8 @@ pub struct ToolbarView {
     pub swatches: Vec<Color>,
     pub can_undo: bool,
     pub can_redo: bool,
+    /// Cursor toggle: Some(on) when the pointer can be put into the capture.
+    pub cursor: Option<bool>,
 }
 
 impl Scene<'_> {
@@ -607,9 +609,12 @@ fn toolbar(s: &Scene, tg: &mut Target, v: &ToolbarView) {
                     Hit::Select => v.mode == Mode::Select,
                     Hit::Move => v.mode == Mode::Move,
                     Hit::Resize => v.mode == Mode::Resize,
+                    Hit::Cursor => v.cursor == Some(true),
                     _ => false,
                 };
-                let disabled = (*hit == Hit::Undo && !v.can_undo) || (*hit == Hit::Redo && !v.can_redo);
+                let disabled = (*hit == Hit::Undo && !v.can_undo)
+                    || (*hit == Hit::Redo && !v.can_redo)
+                    || (*hit == Hit::Cursor && v.cursor.is_none());
                 let bg = rounded(bx, by, bw, bh, 8.0);
                 if active {
                     tg.fill_path(bg, &paint(t.accent));
@@ -710,6 +715,11 @@ fn icon(tg: &mut Target, hit: Hit, cx: f32, cy: f32, c: Color) {
             tg.stroke_path(seg(&[(-6.5, 6.5), (6.5, -6.5)]), &p, &line);
             tg.stroke_path(seg(&[(0.5, -6.5), (6.5, -6.5), (6.5, -0.5)]), &p, &line);
             tg.stroke_path(seg(&[(-6.5, 0.5), (-6.5, 6.5), (-0.5, 6.5)]), &p, &line);
+        }
+        Hit::Cursor => {
+            // A mouse pointer.
+            let arrow = [(-5.0, -8.5), (-5.0, 5.5), (-1.6, 2.4), (1.0, 8.0), (3.6, 6.8), (1.0, 1.4), (5.6, 1.4), (-5.0, -8.5)];
+            tg.stroke_path(seg(&arrow), &p, &line);
         }
         Hit::Undo | Hit::Redo => {
             let m = if hit == Hit::Undo { 1.0 } else { -1.0 };
@@ -1187,6 +1197,7 @@ mod tests {
                         swatches: std::iter::once(theme.accent).chain(PALETTE).collect(),
                         can_undo: ed.can_undo(),
                         can_redo: ed.can_redo(),
+                        cursor: Some(false),
                     },
                     hint: ed.size_label(),
                     outline: match (ed.mode, ed.drag) {
@@ -1333,6 +1344,7 @@ mod tests {
                     swatches: std::iter::once(theme.accent).chain(PALETTE).collect(),
                     can_undo: ed.can_undo(),
                     can_redo: ed.can_redo(),
+                    cursor: Some(true),
                 },
                 hint: None,
                 outline,
@@ -1383,6 +1395,7 @@ mod tests {
                     swatches: std::iter::once(theme.accent).chain(PALETTE).collect(),
                     can_undo: ed.can_undo(),
                     can_redo: ed.can_redo(),
+                    cursor: Some(false),
                 },
                 hint: None,
                 outline: None,
@@ -1436,6 +1449,7 @@ mod tests {
                     swatches: std::iter::once(theme.accent).chain(PALETTE).collect(),
                     can_undo: false,
                     can_redo: false,
+                    cursor: Some(false),
                 },
                 hint: None,
                 outline: None,

@@ -20,7 +20,7 @@ use wayland_client::{
     protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface},
 };
 
-use super::editor::{Drag, Hit, MOVE_KEY, Mode, RESIZE_KEY, SELECT_KEY};
+use super::editor::{CURSOR_KEY, Drag, Hit, MOVE_KEY, Mode, RESIZE_KEY, SELECT_KEY};
 use super::{App, BTN_LEFT, BTN_RIGHT, CLICK_SLOP, Selection};
 use crate::annotate::Tool;
 use crate::geometry::Rect;
@@ -125,6 +125,10 @@ impl App {
                             if let Some(t) = &mut e.typing {
                                 t.color = c;
                             }
+                        }
+                        Hit::Cursor => {
+                            self.toggle_cursor();
+                            return true;
                         }
                         Hit::Undo => e.undo(),
                         Hit::Redo => e.redo(),
@@ -251,6 +255,7 @@ impl App {
             Some(SELECT_KEY) if !ctrl => e.pick(Mode::Select),
             Some(MOVE_KEY) if !ctrl => e.pick(Mode::Move),
             Some(RESIZE_KEY) if !ctrl => e.pick(Mode::Resize),
+            Some(CURSOR_KEY) if !ctrl => self.toggle_cursor(),
             Some(l) if !ctrl => match Tool::ALL.iter().copied().find(|t| t.key() == l) {
                 Some(t) => e.pick(Mode::Draw(t)),
                 None => return false,

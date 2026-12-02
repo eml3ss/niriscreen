@@ -124,7 +124,9 @@ click the active tool again) and select the region:
 | Blur, Pixelate | B, X | strength / block size |
 | Smart eraser: a rectangle filled with the colour where the drag starts | I | — |
 
-Also on the toolbar: seven colours (the first is the theme accent), undo / redo (Ctrl+Z,
+Also on the toolbar: seven colours (the first is the theme accent), the cursor button (K:
+put the pointer into the capture or leave it out; the overlay shows which, and it starts from
+`capture.show_cursor`), undo / redo (Ctrl+Z,
 Ctrl+Y or Ctrl+Shift+Z; moves are undone too) and close (Esc). Drag the six dots on the left to move it (only they move it). Right click
 drops the shape being drawn. Tool keys match physical keys, so they work in any layout.
 

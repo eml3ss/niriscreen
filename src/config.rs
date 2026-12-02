@@ -38,6 +38,8 @@ pub struct CaptureConfig {
     pub format: Format,
     /// 1–100 for lossy formats; 100 means lossless where the format has it (JXL, WebP, AVIF).
     pub quality: u8,
+    /// Put the pointer into captures. When selecting a region it is the starting state of
+    /// the toolbar's cursor button.
     pub show_cursor: bool,
     /// Show the drawing toolbar on the region-selection screen (arrows, text, blur,
     /// pixelate…). Selecting a region captures it with whatever was drawn.
@@ -292,7 +294,7 @@ save_dir = "~/Pictures/Screenshots"
 filename = "%Y-%m-%d_%H-%M-%S_{workflow}"   # strftime + {workflow}; extension from `format`
 format = "png"           # png | jxl | avif | webp
 quality = 90             # 1-100 for jxl/avif/webp; 100 = lossless
-show_cursor = false
+show_cursor = false      # pointer in the capture (the selection toolbar can switch it, K)
 editor = true            # drawing toolbar on the selection screen (arrows, text, blur…)
 window_snap = true       # highlight the window under the cursor; a click captures it
 default_tasks = ["save", "clipboard", "notify"]
