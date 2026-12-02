@@ -56,7 +56,7 @@ impl Hit {
             Hit::Panel => String::new(),
             Hit::Select => tr!("Выделение области (S)", "Select a region (S)").into(),
             Hit::Move => tr!("Перемещение фигур (V)", "Move shapes (V)").into(),
-            Hit::Resize => tr!("Размер фигур (Z), Shift — с пропорциями", "Resize shapes (Z), Shift keeps proportions").into(),
+            Hit::Resize => tr!("Размер фигур (Z)", "Resize shapes (Z)").into(),
             Hit::Tool(t) => format!("{} ({})", t.label(), t.key().to_ascii_uppercase()),
             Hit::Swatch(_) => tr!("Цвет", "Colour").into(),
             Hit::Undo => tr!("Отменить (Ctrl+Z)", "Undo (Ctrl+Z)").into(),
@@ -82,6 +82,17 @@ const PAD: f64 = 7.0;
 const GRIP: f64 = 16.0;
 const SEP: f64 = 13.0;
 const SWATCH: f64 = 24.0;
+
+/// `p` moved onto the nearest 45° direction from `from` (its projection on it).
+pub fn snap_angle(from: P, p: P) -> P {
+    let (dx, dy) = (p.0 - from.0, p.1 - from.1);
+    let k = (dy.atan2(dx) / std::f64::consts::FRAC_PI_4).round() as i32;
+    // Exact directions: axis steps keep one coordinate, diagonals share |dx| = |dy|.
+    let (ux, uy) = [(1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (-1.0, 1.0), (-1.0, 0.0), (-1.0, -1.0), (0.0, -1.0), (1.0, -1.0)]
+        [k.rem_euclid(8) as usize];
+    let t = (dx * ux + dy * uy) / (ux * ux + uy * uy);
+    (from.0 + t * ux, from.1 + t * uy)
+}
 
 /// Toolbar geometry (global coordinates).
 #[derive(Debug, Clone, PartialEq)]
@@ -290,21 +301,24 @@ impl Editor {
         }
     }
 
-    /// Continues the drawing to `p`. With `straight` (Shift) a pen or highlighter stroke
-    /// runs as a straight line from where it was when Shift went down; letting go of
-    /// Shift goes on freehand from the line's end.
-    pub fn draw_to(&mut self, p: P, straight: bool) {
+    /// Continues the drawing to `p`.
+    ///
+    /// With `straight` (Shift) a pen or highlighter stroke runs as a straight line from
+    /// where it was when Shift went down; letting go goes on freehand from the line's end.
+    /// With `snap` (Ctrl) arrows, lines and that straight part keep to 45° steps.
+    pub fn draw_to(&mut self, p: P, straight: bool, snap: bool) {
         let Some(a) = &mut self.drawing else { return };
-        match (straight, self.straight_from) {
-            (true, Some(anchor)) => a.straight_to(anchor, p),
-            (true, None) => {
-                self.straight_from = a.last_point();
-                match self.straight_from {
-                    Some(anchor) => a.straight_to(anchor, p),
-                    None => a.drag_to(p),
-                }
+        match &a.shape {
+            Shape::Arrow { a: from, .. } | Shape::Line { a: from, .. } => {
+                let to = if snap { snap_angle(*from, p) } else { p };
+                a.drag_to(to);
             }
-            (false, _) => {
+            Shape::Pen { pts } | Shape::Marker { pts } if straight || snap => {
+                let anchor = *self.straight_from.get_or_insert(pts.len().saturating_sub(1));
+                let from = pts.get(anchor).copied().unwrap_or(p);
+                a.straight_to(anchor, if snap { snap_angle(from, p) } else { p });
+            }
+            _ => {
                 self.straight_from = None;
                 a.drag_to(p);
             }
@@ -522,7 +536,7 @@ mod tests {
         let accent = Color::rgb(1, 2, 3);
         e.pick(Mode::Draw(Tool::Rect));
         e.begin((100.0, 100.0), accent);
-        e.draw_to((200.0, 150.0), false);
+        e.draw_to((200.0, 150.0), false, false);
         e.end_draw();
         e.pick(Mode::Move);
         let idx = e.shape_at((150.0, 125.0), &text).expect("rect under the pointer");
@@ -556,7 +570,7 @@ mod tests {
         assert!(!e.can_redo(), "a new annotation clears redo");
         e.pick(Mode::Draw(Tool::Rect));
         e.begin((50.0, 50.0), accent);
-        e.draw_to((51.0, 51.0), false);
+        e.draw_to((51.0, 51.0), false, false);
         e.end_draw();
         assert_eq!(e.annotations.len(), 2, "a click without a drag draws nothing");
         e.pick(Mode::Draw(Tool::Text));
@@ -572,18 +586,18 @@ mod tests {
         for tool in [Tool::Pen, Tool::Marker] {
             e.pick(Mode::Draw(tool));
             e.begin((10.0, 10.0), accent);
-            e.draw_to((20.0, 30.0), false);
+            e.draw_to((20.0, 30.0), false, false);
             // Shift: a straight segment from (20, 30) that follows the pointer.
-            e.draw_to((40.0, 35.0), true);
-            e.draw_to((60.0, 90.0), true);
-            e.draw_to((80.0, 40.0), true);
+            e.draw_to((40.0, 35.0), true, false);
+            e.draw_to((60.0, 90.0), true, false);
+            e.draw_to((80.0, 40.0), true, false);
             let pts = |e: &Editor| match &e.drawing.as_ref().unwrap().shape {
                 Shape::Pen { pts } | Shape::Marker { pts } => pts.clone(),
                 _ => unreachable!(),
             };
             assert_eq!(pts(&e), vec![(10.0, 10.0), (20.0, 30.0), (80.0, 40.0)]);
             // Shift released: freehand again from the line's end.
-            e.draw_to((90.0, 50.0), false);
+            e.draw_to((90.0, 50.0), false, false);
             assert_eq!(pts(&e).len(), 4);
             e.end_draw();
         }
@@ -597,7 +611,7 @@ mod tests {
         let accent = Color::rgb(1, 2, 3);
         e.pick(Mode::Draw(Tool::Rect));
         e.begin((100.0, 100.0), accent);
-        e.draw_to((200.0, 150.0), false);
+        e.draw_to((200.0, 150.0), false, false);
         e.end_draw();
         e.pick(Mode::Resize);
         // Grab near the bottom-right corner: the top-left stays.
@@ -630,5 +644,27 @@ mod tests {
         assert_eq!(e.size_label(), None);
         e.adjust_size(3.0);
         assert_eq!(e.size(Tool::Eraser), Tool::Eraser.default_size());
+    }
+
+    #[test]
+    fn ctrl_snaps_to_45_degrees() {
+        assert_eq!(snap_angle((0.0, 0.0), (100.0, 7.0)), (100.0, 0.0));
+        assert_eq!(snap_angle((10.0, 10.0), (13.0, -90.0)), (10.0, -90.0));
+        assert_eq!(snap_angle((0.0, 0.0), (-52.0, 48.0)), (-50.0, 50.0));
+        let mut e = Editor::new(Rect::new(0.0, 0.0, 500.0, 500.0));
+        let accent = Color::rgb(1, 2, 3);
+        e.pick(Mode::Draw(Tool::Arrow));
+        e.begin((100.0, 100.0), accent);
+        e.draw_to((200.0, 108.0), false, true);
+        assert!(matches!(e.drawing.as_ref().unwrap().shape, Shape::Arrow { b: (200.0, 100.0), .. }));
+        e.end_draw();
+        e.pick(Mode::Draw(Tool::Pen));
+        e.begin((10.0, 10.0), accent);
+        e.draw_to((20.0, 30.0), false, false);
+        e.draw_to((61.0, 69.0), false, true); // Ctrl: straight and diagonal from (20, 30)
+        match &e.drawing.as_ref().unwrap().shape {
+            Shape::Pen { pts } => assert_eq!(pts.last(), Some(&(60.0, 70.0))),
+            _ => unreachable!(),
+        }
     }
 }

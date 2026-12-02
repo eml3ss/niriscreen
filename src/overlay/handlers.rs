@@ -94,7 +94,7 @@ impl App {
                 self.cursor = Some(g);
                 match e.drag {
                     Some(Drag::Toolbar { grab }) => e.move_toolbar(grab, g, &outputs),
-                    Some(Drag::Draw) => e.draw_to(g, self.mods.shift),
+                    Some(Drag::Draw) => e.draw_to(g, self.mods.shift, self.mods.ctrl),
                     Some(Drag::Shape { .. }) => e.move_to(g),
                     Some(Drag::Resize { .. }) => e.resize_to(g, self.mods.shift),
                     // While dragging out a region the toolbar does not react.
@@ -303,13 +303,13 @@ impl KeyboardHandler for App {
     }
 
     fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, m: Modifiers, _: RawModifiers, _: u32) {
-        let shift_changed = m.shift != self.mods.shift;
+        let changed = m.shift != self.mods.shift || m.ctrl != self.mods.ctrl;
         self.mods = m;
-        // Shift turns a freehand stroke straight (and back), or a resize proportional,
-        // without moving the pointer.
-        if let (true, Some(c), Some(e)) = (shift_changed, self.cursor, self.editor.as_mut()) {
+        // Shift / Ctrl turn a stroke straight or snapped (and back), or a resize
+        // proportional, without moving the pointer.
+        if let (true, Some(c), Some(e)) = (changed, self.cursor, self.editor.as_mut()) {
             match e.drag {
-                Some(Drag::Draw) => e.draw_to(c, m.shift),
+                Some(Drag::Draw) => e.draw_to(c, m.shift, m.ctrl),
                 Some(Drag::Resize { .. }) => e.resize_to(c, m.shift),
                 _ => return,
             }

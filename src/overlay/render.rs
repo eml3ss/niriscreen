@@ -691,23 +691,25 @@ fn icon(tg: &mut Target, hit: Hit, cx: f32, cy: f32, c: Color) {
             }
         }
         Hit::Tool(Tool::Eraser) => {
-            // An eraser block, tilted, with its sleeve filled and a sparkle.
-            tg.stroke_path(seg(&[(-8.0, 3.0), (-1.0, -4.0), (5.0, 2.0), (-2.0, 9.0), (-5.0, 9.0), (-8.0, 6.0), (-8.0, 3.0)]), &p, &line);
+            // An eraser block, tilted, with its sleeve filled; kept within the other
+            // icons' height (y -8..7).
+            let q = |x: f32, y: f32| (x * 0.9, y * 0.9 - 1.0);
+            let body = [(-8.0, 3.0), (-1.0, -4.0), (5.0, 2.0), (-2.0, 9.0), (-5.0, 9.0), (-8.0, 6.0), (-8.0, 3.0)];
+            tg.stroke_path(seg(&body.map(|(x, y)| q(x, y))), &p, &line);
             let mut tip = PathBuilder::new();
-            tip.move_to(cx - 1.0, cy - 4.0);
-            tip.line_to(cx + 3.0, cy - 8.0);
-            tip.line_to(cx + 9.0, cy - 2.0);
-            tip.line_to(cx + 5.0, cy + 2.0);
+            for (i, (x, y)) in [(-1.0, -4.0), (3.0, -8.0), (9.0, -2.0), (5.0, 2.0)].into_iter().enumerate() {
+                let (x, y) = q(x, y);
+                if i == 0 { tip.move_to(cx + x, cy + y) } else { tip.line_to(cx + x, cy + y) }
+            }
             tip.close();
             tg.fill_path(tip.finish(), &p);
-            tg.stroke_path(seg(&[(2.0, 9.0), (8.0, 9.0)]), &p, &line);
+            tg.stroke_path(seg(&[q(2.0, 9.0), q(8.0, 9.0)]), &p, &line);
         }
         Hit::Resize => {
-            // A corner box with a diagonal double arrow.
+            // A corner bracket with a diagonal arrow out of it.
             tg.stroke_path(seg(&[(-8.0, -1.0), (-8.0, 8.0), (1.0, 8.0)]), &p, &line);
             tg.stroke_path(seg(&[(-4.0, 4.0), (7.0, -7.0)]), &p, &line);
             tg.stroke_path(seg(&[(1.0, -7.0), (7.0, -7.0), (7.0, -1.0)]), &p, &line);
-            tg.stroke_path(seg(&[(-4.0, -1.0), (-4.0, 4.0), (1.0, 4.0)]), &p, &line);
         }
         Hit::Undo | Hit::Redo => {
             let m = if hit == Hit::Undo { 1.0 } else { -1.0 };
@@ -1212,13 +1214,13 @@ mod tests {
                 s.ed.pick(Mode::Draw(Tool::Arrow));
             }),
             Box::new(move |s| s.ed.begin((400.0, 300.0), accent)),
-            Box::new(|s| s.ed.draw_to((520.5, 377.25), false)),
-            Box::new(|s| s.ed.draw_to((610.0, 420.0), false)),
+            Box::new(|s| s.ed.draw_to((520.5, 377.25), false, false)),
+            Box::new(|s| s.ed.draw_to((610.0, 420.0), false, false)),
             Box::new(|s| s.ed.end_draw()),
             Box::new(|s| s.ed.pick(Mode::Draw(Tool::Blur))),
             Box::new(move |s| s.ed.begin((700.0, 250.0), accent)),
-            Box::new(|s| s.ed.draw_to((820.0, 330.0), false)),
-            Box::new(|s| s.ed.draw_to((760.0, 300.0), false)),
+            Box::new(|s| s.ed.draw_to((820.0, 330.0), false, false)),
+            Box::new(|s| s.ed.draw_to((760.0, 300.0), false, false)),
             Box::new(|s| s.ed.end_draw()),
             Box::new(|s| s.ed.pick(Mode::Draw(Tool::Text))),
             Box::new(move |s| s.ed.begin((450.0, 500.0), accent)),
@@ -1238,7 +1240,7 @@ mod tests {
             // Smart eraser (colour set by the overlay from the screenshot), then resizing.
             Box::new(|s| s.ed.pick(Mode::Draw(Tool::Eraser))),
             Box::new(move |s| s.ed.begin((1100.0, 200.0), accent)),
-            Box::new(|s| s.ed.draw_to((1180.5, 260.25), false)),
+            Box::new(|s| s.ed.draw_to((1180.5, 260.25), false, false)),
             Box::new(|s| s.ed.end_draw()),
             Box::new(|s| s.ed.pick(Mode::Resize)),
             Box::new(|s| s.ed.hover_shape = Some(0)), // dashed outline with corner handles
@@ -1302,7 +1304,7 @@ mod tests {
         let mut ed = Editor::new(Rect::new(0.0, 0.0, w as f64, h as f64));
         ed.pick(Mode::Draw(Tool::Arrow));
         ed.begin((300.0, 420.0), theme.accent);
-        ed.draw_to((520.0, 300.0), false);
+        ed.draw_to((520.0, 300.0), false, false);
         ed.end_draw();
         ed.pick(Mode::Resize);
         ed.hover = Some(Hit::Tool(Tool::Eraser));
@@ -1356,7 +1358,7 @@ mod tests {
         let mut ed = Editor::new(Rect::new(0.0, 0.0, 1920.0, 1080.0));
         ed.pick(Mode::Draw(Tool::Pixelate));
         ed.begin((100.0, 100.0), theme.accent);
-        ed.draw_to((600.0, 600.0), false);
+        ed.draw_to((600.0, 600.0), false, false);
         ed.end_draw();
         ed.pick(Mode::Select);
         let sel = Rect::new(300.0, 300.0, 600.0, 400.0); // its top-left edge crosses the patch
