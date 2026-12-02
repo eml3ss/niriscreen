@@ -46,7 +46,7 @@ use crate::niri::ipc::Window;
 use crate::theme::{Theme, watch};
 use crate::annotate::{Annotation, FxCache};
 use crate::tr;
-use editor::{Editor, PALETTE};
+use editor::{Drag, Editor, Mode, PALETTE};
 use render::{Backdrop, EditView, IRect, Item, Scene, Target, ToolbarView};
 use crate::text::Text;
 
@@ -364,7 +364,7 @@ impl App {
     /// A drawing tool is active, or the pointer is on the toolbar: no selection
     /// crosshair, magnifier or window highlight then.
     fn tool_mode(&self) -> bool {
-        self.editor.as_ref().is_some_and(|e| e.tool.is_some() || e.hover.is_some() || e.drag.is_some())
+        self.editor.as_ref().is_some_and(|e| e.mode != Mode::Select || e.hover.is_some() || e.drag.is_some())
     }
 
     fn hover(&self, idx: usize) -> Option<&Window> {
@@ -552,13 +552,23 @@ impl App {
             toolbar: ToolbarView {
                 tb,
                 hover: e.hover,
-                tool: e.tool,
+                mode: e.mode,
                 swatch: e.swatch,
                 swatches,
                 can_undo: e.can_undo(),
                 can_redo: e.can_redo(),
             },
             hint,
+            outline: match (e.mode, e.drag) {
+                (_, Some(Drag::Shape { idx, .. })) => Some(idx),
+                (Mode::Move, _) => e.hover_shape,
+                _ => None,
+            }
+            .and_then(|i| e.annotations.get(i))
+            .map(|a| {
+                let b = a.bounds(&self.text);
+                Rect::new(b.x + dx - 3.0, b.y + dy - 3.0, b.w + 6.0, b.h + 6.0)
+            }),
         })
     }
 

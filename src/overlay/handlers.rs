@@ -20,7 +20,7 @@ use wayland_client::{
     protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface},
 };
 
-use super::editor::{Drag, Hit, SELECT_KEY};
+use super::editor::{Drag, Hit, MOVE_KEY, Mode, SELECT_KEY};
 use super::{App, BTN_LEFT, BTN_RIGHT, CLICK_SLOP, Selection};
 use crate::annotate::Tool;
 
@@ -94,7 +94,12 @@ impl App {
                     Some(Drag::Toolbar { grab }) => e.move_toolbar(grab, g),
                     Some(Drag::Draw) => e.draw_to(g),
                     // While dragging out a region the toolbar does not react.
-                    None => e.hover = if selecting { None } else { e.hit(&tb, g) },
+                    Some(Drag::Shape { .. }) => e.move_to(g),
+                    // While dragging out a region the toolbar does not react.
+                    None => {
+                        e.hover = if selecting { None } else { e.hit(&tb, g) };
+                        e.hover_shape = if e.mode == Mode::Move && e.hover.is_none() { e.shape_at(g, &self.text) } else { None };
+                    }
                 }
                 false // selection still tracks the cursor
             }
@@ -106,8 +111,9 @@ impl App {
                 if let Some(hit) = e.hit(&tb, g) {
                     match hit {
                         Hit::Grip => e.start_toolbar_drag(&tb, g),
-                        Hit::Select => e.pick(None),
-                        Hit::Tool(t) => e.pick(Some(t)),
+                        Hit::Select => e.pick(Mode::Select),
+                        Hit::Move => e.pick(Mode::Move),
+                        Hit::Tool(t) => e.pick(Mode::Draw(t)),
                         Hit::Swatch(i) => {
                             e.swatch = i;
                             let c = e.color(accent);
@@ -120,7 +126,12 @@ impl App {
                         Hit::Close => self.result = Some(Selection::Cancelled),
                     }
                     true
-                } else if e.tool.is_some() {
+                } else if e.mode == Mode::Move {
+                    if let Some(idx) = e.shape_at(g, &self.text) {
+                        e.begin_move(idx, g);
+                    }
+                    true
+                } else if e.tool().is_some() {
                     e.begin(g, accent);
                     true
                 } else {
@@ -133,6 +144,11 @@ impl App {
                     true
                 }
                 Some(Drag::Toolbar { .. }) => true,
+                Some(d @ Drag::Shape { .. }) => {
+                    e.drag = Some(d);
+                    e.end_move();
+                    true
+                }
                 None => false,
             },
             // Right click while drawing drops the shape; otherwise it is selection's.
@@ -144,7 +160,7 @@ impl App {
                     false
                 }
             }
-            PointerEventKind::Axis { vertical, .. } if e.tool.is_some() => {
+            PointerEventKind::Axis { vertical, .. } if e.tool().is_some() => {
                 let steps = if vertical.discrete != 0 { vertical.discrete as f64 } else { vertical.absolute.signum() };
                 if steps != 0.0 {
                     e.adjust_size(-steps); // wheel up: bigger
@@ -158,11 +174,13 @@ impl App {
     /// Cursor image for what a click would do.
     fn update_cursor_icon(&mut self, conn: &Connection) {
         let icon = match &self.editor {
-            Some(e) => match (e.drag, e.hover, e.tool) {
-                (Some(Drag::Toolbar { .. }), _, _) => CursorIcon::Grabbing,
+            Some(e) => match (e.drag, e.hover, e.mode) {
+                (Some(Drag::Toolbar { .. } | Drag::Shape { .. }), _, _) => CursorIcon::Grabbing,
                 (_, Some(Hit::Grip), _) => CursorIcon::Grab,
                 (_, Some(_), _) => CursorIcon::Pointer,
-                (_, None, Some(Tool::Text)) => CursorIcon::Text,
+                (_, None, Mode::Move) if e.hover_shape.is_some() => CursorIcon::Grab,
+                (_, None, Mode::Move) => CursorIcon::Default,
+                (_, None, Mode::Draw(Tool::Text)) => CursorIcon::Text,
                 _ => CursorIcon::Crosshair,
             },
             None => CursorIcon::Crosshair,
@@ -198,9 +216,10 @@ impl App {
             Some('z') if ctrl && shift => e.redo(),
             Some('z') if ctrl => e.undo(),
             Some('y') if ctrl => e.redo(),
-            Some(SELECT_KEY) if !ctrl => e.pick(None),
+            Some(SELECT_KEY) if !ctrl => e.pick(Mode::Select),
+            Some(MOVE_KEY) if !ctrl => e.pick(Mode::Move),
             Some(l) if !ctrl => match Tool::ALL.iter().copied().find(|t| t.key() == l) {
-                Some(t) => e.pick(Some(t)),
+                Some(t) => e.pick(Mode::Draw(t)),
                 None => return false,
             },
             _ => return false,

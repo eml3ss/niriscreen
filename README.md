@@ -91,6 +91,9 @@ Strings sit next to the code as `tr!("…", "…")` pairs.
 Drag: region · click a window: window · click empty space / Enter / F: whole screen ·
 C: copy the colour under the cursor · M: magnifier · right click: drop the selection / quit · Esc: cancel.
 
+The size pill sits above the selection; with no room there, below it, then to its left or
+right; it goes inside the selection only when the monitor has no room around it at all.
+
 A selection can cross from one monitor to another. It lives in niri's global layout
 coordinates; each monitor draws its part (the border only on the real edges, the size label
 once), and the capture is stitched from every monitor it touches at full resolution. With
@@ -110,6 +113,7 @@ click the active tool again) and select the region:
 
 | Tool | Key | Wheel changes |
 |---|---|---|
+| Move shapes already drawn (dashed frame on hover) | V | — |
 | Rectangle, Ellipse, Arrow, Line | R, E, A, L | stroke width |
 | Pen, Highlighter | P, H | width |
 | Text (click, type, Enter) | T | font size |
@@ -117,7 +121,7 @@ click the active tool again) and select the region:
 | Blur, Pixelate | B, X | strength / block size |
 
 Also on the toolbar: seven colours (the first is the theme accent), undo / redo (Ctrl+Z,
-Ctrl+Y or Ctrl+Shift+Z) and close (Esc). Drag the grip on the left to move it. Right click
+Ctrl+Y or Ctrl+Shift+Z; moves are undone too) and close (Esc). Drag the grip on the left to move it. Right click
 drops the shape being drawn. Tool keys match physical keys, so they work in any layout.
 
 Annotations are vector data in global coordinates: they work on a selection spanning

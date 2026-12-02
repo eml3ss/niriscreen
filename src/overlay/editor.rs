@@ -1,12 +1,13 @@
 //! The drawing toolbar, shown as soon as the overlay opens (ShareX-style).
 //!
 //! The first tool is region selection: dragging a region captures it right away, with
-//! everything drawn so far. The other tools draw on the frozen screen first. All
-//! coordinates are global (like the selection), so drawing and the toolbar work across
-//! monitors.
+//! everything drawn so far. Move drags shapes already drawn; the other tools draw on the
+//! frozen screen. All coordinates are global (like the selection), so drawing and the
+//! toolbar work across monitors.
 
 use crate::annotate::{Annotation, Shape, Tool};
 use crate::geometry::Rect;
+use crate::text::Text;
 use crate::theme::Color;
 use crate::{tr, trf};
 
@@ -18,6 +19,8 @@ pub enum Hit {
     Grip,
     /// Region selection (no drawing tool).
     Select,
+    /// Drag shapes already drawn.
+    Move,
     Tool(Tool),
     Swatch(usize),
     Undo,
@@ -27,12 +30,23 @@ pub enum Hit {
 
 /// Shortcut of the selection tool.
 pub const SELECT_KEY: char = 's';
+/// Shortcut of the move tool.
+pub const MOVE_KEY: char = 'v';
+
+/// What the left button does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Select,
+    Move,
+    Draw(Tool),
+}
 
 impl Hit {
     pub fn tooltip(self) -> String {
         match self {
             Hit::Grip => tr!("Перетащить панель", "Drag the toolbar").into(),
             Hit::Select => tr!("Выделение области  (S)", "Select a region  (S)").into(),
+            Hit::Move => tr!("Перемещение фигур  (V)", "Move shapes  (V)").into(),
             Hit::Tool(t) => format!("{}  ({})", t.label(), t.key().to_ascii_uppercase()),
             Hit::Swatch(_) => tr!("Цвет", "Colour").into(),
             Hit::Undo => tr!("Отменить  (Ctrl+Z)", "Undo  (Ctrl+Z)").into(),
@@ -91,8 +105,10 @@ fn layout(x: f64, y: f64) -> Toolbar {
     };
     buttons.push((Hit::Grip, Rect::new(cx, top, GRIP, BTN)));
     cx += GRIP + GAP;
-    buttons.push((Hit::Select, Rect::new(cx, top, BTN, BTN)));
-    cx += BTN + GAP;
+    for h in [Hit::Select, Hit::Move] {
+        buttons.push((h, Rect::new(cx, top, BTN, BTN)));
+        cx += BTN + GAP;
+    }
     sep(&mut cx, &mut seps);
     for t in Tool::ALL {
         buttons.push((Hit::Tool(t), Rect::new(cx, top, BTN, BTN)));
@@ -117,15 +133,18 @@ fn layout(x: f64, y: f64) -> Toolbar {
 pub enum Drag {
     Toolbar { grab: P },
     Draw,
+    /// Moving annotation `idx`; `last` is the previous pointer position.
+    Shape { idx: usize, last: P, moved: bool },
 }
 
 pub struct Editor {
-    /// None: region selection.
-    pub tool: Option<Tool>,
+    pub mode: Mode,
     pub swatch: usize,
     sizes: [f32; Tool::ALL.len()],
     pub annotations: Vec<Annotation>,
-    redo: Vec<Annotation>,
+    /// States before each change (undo) and after undone ones (redo).
+    history: Vec<Vec<Annotation>>,
+    future: Vec<Vec<Annotation>>,
     pub drawing: Option<Annotation>,
     pub typing: Option<Annotation>,
     /// Output the toolbar starts on (top centre).
@@ -134,24 +153,34 @@ pub struct Editor {
     toolbar_at: Option<P>,
     pub drag: Option<Drag>,
     pub hover: Option<Hit>,
-    next_step: u32,
+    /// Shape under the pointer in move mode.
+    pub hover_shape: Option<usize>,
 }
 
 impl Editor {
     pub fn new(home: Rect) -> Editor {
         Editor {
-            tool: None,
+            mode: Mode::Select,
             swatch: 1, // red: stands out on most screenshots
             sizes: Tool::ALL.map(Tool::default_size),
             annotations: Vec::new(),
-            redo: Vec::new(),
+            history: Vec::new(),
+            future: Vec::new(),
             drawing: None,
             typing: None,
             home,
             toolbar_at: None,
             drag: None,
             hover: None,
-            next_step: 1,
+            hover_shape: None,
+        }
+    }
+
+    /// The drawing tool, if one is active.
+    pub fn tool(&self) -> Option<Tool> {
+        match self.mode {
+            Mode::Draw(t) => Some(t),
+            _ => None,
         }
     }
 
@@ -165,7 +194,7 @@ impl Editor {
 
     /// Mouse wheel: thicker / thinner, stronger / weaker, bigger / smaller.
     pub fn adjust_size(&mut self, steps: f64) {
-        let Some(tool) = self.tool else { return };
+        let Some(tool) = self.tool() else { return };
         let i = Tool::ALL.iter().position(|t| *t == tool).unwrap();
         let step = if self.sizes[i] >= 10.0 { 2.0 } else { 1.0 };
         self.sizes[i] = (self.sizes[i] + steps as f32 * step).clamp(1.0, 96.0);
@@ -175,14 +204,15 @@ impl Editor {
     }
 
     pub fn size_label(&self) -> Option<String> {
-        let tool = self.tool?;
+        let tool = self.tool()?;
         Some(trf!("{}: {}", "{}: {}", tool.label(), self.size(tool)))
     }
 
-    /// Picks a tool (None: selection). Picking the active tool again goes back to selection.
-    pub fn pick(&mut self, tool: Option<Tool>) {
+    /// Picks a mode. Picking the active tool (or Move) again goes back to selection.
+    pub fn pick(&mut self, mode: Mode) {
         self.commit_text();
-        self.tool = if tool.is_some() && self.tool == tool { None } else { tool };
+        self.hover_shape = None;
+        self.mode = if mode != Mode::Select && self.mode == mode { Mode::Select } else { mode };
     }
 
     /// Top centre of the home output, or where the user dragged it.
@@ -212,15 +242,14 @@ impl Editor {
 
     /// Starts an annotation with the current tool at `p` (steps and text are placed at once).
     pub fn begin(&mut self, p: P, accent: Color) {
-        let Some(tool) = self.tool else { return };
+        let Some(tool) = self.tool() else { return };
         self.commit_text();
         let mut a = Annotation::start(tool, p, self.color(accent), self.size(tool));
         match tool {
             Tool::Step => {
                 if let Shape::Step { n, .. } = &mut a.shape {
-                    *n = self.next_step;
+                    *n = self.next_step();
                 }
-                self.next_step += 1;
                 self.push(a);
             }
             Tool::Text => {
@@ -250,9 +279,61 @@ impl Editor {
         }
     }
 
+    /// The number the next step annotation gets.
+    fn next_step(&self) -> u32 {
+        self.annotations
+            .iter()
+            .filter_map(|a| match a.shape {
+                Shape::Step { n, .. } => Some(n),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0)
+            + 1
+    }
+
+    /// Remembers the current state for undo, before a change.
+    fn snapshot(&mut self) {
+        self.history.push(self.annotations.clone());
+        if self.history.len() > 200 {
+            self.history.remove(0);
+        }
+        self.future.clear();
+    }
+
     fn push(&mut self, a: Annotation) {
+        self.snapshot();
         self.annotations.push(a);
-        self.redo.clear();
+    }
+
+    /// Topmost shape under `p` (its painted area, a few pixels of slack).
+    pub fn shape_at(&self, p: P, text: &Text) -> Option<usize> {
+        self.annotations.iter().rposition(|a| {
+            let b = a.bounds(text);
+            Rect::new(b.x - 3.0, b.y - 3.0, b.w + 6.0, b.h + 6.0).contains(p)
+        })
+    }
+
+    pub fn begin_move(&mut self, idx: usize, p: P) {
+        self.commit_text();
+        self.snapshot();
+        self.drag = Some(Drag::Shape { idx, last: p, moved: false });
+    }
+
+    pub fn move_to(&mut self, p: P) {
+        if let Some(Drag::Shape { idx, last, .. }) = self.drag {
+            if let Some(a) = self.annotations.get_mut(idx) {
+                *a = a.translated(p.0 - last.0, p.1 - last.1);
+            }
+            self.drag = Some(Drag::Shape { idx, last: p, moved: true });
+        }
+    }
+
+    pub fn end_move(&mut self) {
+        if let Some(Drag::Shape { moved: false, .. }) = self.drag {
+            self.history.pop(); // a click without moving changes nothing
+        }
+        self.drag = None;
     }
 
     pub fn type_char(&mut self, s: &str) {
@@ -276,29 +357,23 @@ impl Editor {
     }
 
     pub fn can_undo(&self) -> bool {
-        !self.annotations.is_empty()
+        !self.history.is_empty()
     }
 
     pub fn can_redo(&self) -> bool {
-        !self.redo.is_empty()
+        !self.future.is_empty()
     }
 
     pub fn undo(&mut self) {
         self.typing = None;
-        if let Some(a) = self.annotations.pop() {
-            if matches!(a.shape, Shape::Step { .. }) {
-                self.next_step = self.next_step.saturating_sub(1).max(1);
-            }
-            self.redo.push(a);
+        if let Some(prev) = self.history.pop() {
+            self.future.push(std::mem::replace(&mut self.annotations, prev));
         }
     }
 
     pub fn redo(&mut self) {
-        if let Some(a) = self.redo.pop() {
-            if matches!(a.shape, Shape::Step { .. }) {
-                self.next_step += 1;
-            }
-            self.annotations.push(a);
+        if let Some(next) = self.future.pop() {
+            self.history.push(std::mem::replace(&mut self.annotations, next));
         }
     }
 
@@ -324,22 +399,53 @@ mod tests {
             assert_eq!(e.hit(&tb, (r.x + r.w / 2.0, r.y + r.h / 2.0)), Some(*h));
         }
         assert_eq!(tb.buttons[1].0, Hit::Select, "selection comes first after the grip");
+        assert_eq!(tb.buttons[2].0, Hit::Move);
     }
 
     #[test]
     fn tools_toggle_back_to_selection() {
         let mut e = Editor::new(Rect::new(0.0, 0.0, 1920.0, 1080.0));
-        assert_eq!(e.tool, None, "opens in selection mode");
-        e.pick(Some(Tool::Arrow));
-        assert_eq!(e.tool, Some(Tool::Arrow));
-        e.pick(Some(Tool::Arrow));
-        assert_eq!(e.tool, None, "same tool again: back to selection");
+        assert_eq!(e.mode, Mode::Select, "opens in selection mode");
+        e.pick(Mode::Draw(Tool::Arrow));
+        assert_eq!(e.tool(), Some(Tool::Arrow));
+        e.pick(Mode::Draw(Tool::Arrow));
+        assert_eq!(e.mode, Mode::Select, "same tool again: back to selection");
+        e.pick(Mode::Move);
+        e.pick(Mode::Move);
+        assert_eq!(e.mode, Mode::Select);
+    }
+
+    #[test]
+    fn move_shapes_with_undo() {
+        let text = Text::load("sans-serif").unwrap();
+        let mut e = Editor::new(Rect::new(0.0, 0.0, 1920.0, 1080.0));
+        let accent = Color::rgb(1, 2, 3);
+        e.pick(Mode::Draw(Tool::Rect));
+        e.begin((100.0, 100.0), accent);
+        e.draw_to((200.0, 150.0));
+        e.end_draw();
+        e.pick(Mode::Move);
+        let idx = e.shape_at((150.0, 125.0), &text).expect("rect under the pointer");
+        assert_eq!(e.shape_at((500.0, 500.0), &text), None);
+        e.begin_move(idx, (150.0, 125.0));
+        e.move_to((180.0, 165.0));
+        e.end_move();
+        assert!(matches!(e.annotations[0].shape, Shape::Rect { a: (130.0, 140.0), b: (230.0, 190.0) }));
+        e.undo();
+        assert!(matches!(e.annotations[0].shape, Shape::Rect { a: (100.0, 100.0), .. }), "undo puts it back");
+        e.redo();
+        assert!(matches!(e.annotations[0].shape, Shape::Rect { a: (130.0, 140.0), .. }));
+        // A click without moving adds no undo step.
+        e.begin_move(0, (150.0, 150.0));
+        e.end_move();
+        e.undo();
+        assert!(matches!(e.annotations[0].shape, Shape::Rect { a: (100.0, 100.0), .. }));
     }
 
     #[test]
     fn undo_redo_and_steps() {
         let mut e = Editor::new(Rect::new(0.0, 0.0, 500.0, 500.0));
-        e.pick(Some(Tool::Step));
+        e.pick(Mode::Draw(Tool::Step));
         let accent = Color::rgb(1, 2, 3);
         e.begin((10.0, 10.0), accent);
         e.begin((20.0, 20.0), accent);
@@ -348,12 +454,12 @@ mod tests {
         e.begin((30.0, 30.0), accent);
         assert!(matches!(e.annotations[1].shape, Shape::Step { n: 2, .. }), "numbering continues after undo");
         assert!(!e.can_redo(), "a new annotation clears redo");
-        e.pick(Some(Tool::Rect));
+        e.pick(Mode::Draw(Tool::Rect));
         e.begin((50.0, 50.0), accent);
         e.draw_to((51.0, 51.0));
         e.end_draw();
         assert_eq!(e.annotations.len(), 2, "a click without a drag draws nothing");
-        e.pick(Some(Tool::Text));
+        e.pick(Mode::Draw(Tool::Text));
         e.begin((100.0, 100.0), accent);
         e.type_char("hi");
         assert_eq!(e.take_annotations().len(), 3, "text being typed is kept");

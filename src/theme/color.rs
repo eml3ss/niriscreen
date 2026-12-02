@@ -32,6 +32,12 @@ impl Color {
         Self { r: m(self.r), g: m(self.g), b: m(self.b), a: self.a }
     }
 
+    /// Mixes toward black by `f` (0..1).
+    pub fn darken(self, f: f32) -> Self {
+        let m = |c: u8| (c as f32 * (1.0 - f)).round() as u8;
+        Self { r: m(self.r), g: m(self.g), b: m(self.b), a: self.a }
+    }
+
     pub fn opaque(self) -> Self {
         Self { a: 255, ..self }
     }

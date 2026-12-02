@@ -13,7 +13,7 @@ use tiny_skia::{
     FillRule, FilterQuality, IntSize, Paint, PathBuilder, Pixmap, PixmapMut, PixmapPaint, Rect as SkRect, Stroke, Transform,
 };
 
-use super::editor::{BTN, Hit, Toolbar};
+use super::editor::{BTN, Hit, Mode, Toolbar};
 use crate::annotate::{self, Annotation, FxCache, Tool};
 use crate::capture::OutputShot;
 use crate::text::Text;
@@ -169,6 +169,8 @@ pub struct EditView {
     pub toolbar: ToolbarView,
     /// Hint line for drawing tools; None keeps the selection hints.
     pub hint: Option<String>,
+    /// Dashed frame around the shape that Move would grab.
+    pub outline: Option<Rect>,
 }
 
 /// Everything the toolbar's pixels depend on.
@@ -176,7 +178,7 @@ pub struct EditView {
 pub struct ToolbarView {
     pub tb: Toolbar,
     pub hover: Option<Hit>,
-    pub tool: Option<Tool>,
+    pub mode: Mode,
     pub swatch: usize,
     pub swatches: Vec<Color>,
     pub can_undo: bool,
@@ -198,12 +200,13 @@ pub enum Item {
     /// Undimmed, tinted window under the cursor, with border.
     Hover(Rect),
     /// Text pill at a fixed spot.
-    Label { text: String, x: f32, y: f32, bg: Color, fg: Color },
+    Label { text: String, x: f32, y: f32, bg: Color, fg: Color, border: Option<Color>, size: f32 },
     HLine(f32),
     VLine(f32),
     Magnifier { cx: f64, cy: f64 },
     Annot(Annotation),
     Caret { x: f32, y: f32, h: f32, color: Color },
+    Outline(Rect),
     Toolbar(ToolbarView),
 }
 
@@ -233,6 +236,9 @@ pub fn items(s: &Scene) -> Vec<Item> {
             let (w, asc, desc) = s.text.measure(text, a.size);
             out.push(Item::Caret { x: (at.0 as f32 + w + 1.0).round(), y: at.1 as f32, h: asc + desc, color: a.color });
         }
+        if let Some(r) = edit.outline {
+            out.push(Item::Outline(r));
+        }
     }
 
     if let Some((cx, cy)) = s.cursor {
@@ -250,14 +256,24 @@ pub fn items(s: &Scene) -> Vec<Item> {
         if let Some(hit) = edit.toolbar.hover {
             if let Some((_, r)) = edit.toolbar.tb.buttons.iter().find(|(h, _)| *h == hit) {
                 let text = hit.tooltip();
-                let (_, ph) = pill_size(s, &text);
+                let size = t.font.size + 4.0;
+                let (pw, ph) = pill_size_at(s, &text, size);
                 let tb = edit.toolbar.tb.rect;
-                // Below the toolbar (it starts at the top of the screen), above if no room.
-                let mut y = (tb.y + tb.h) as f32 + 6.0;
+                // Centred under the button (the toolbar starts at the top), above if no room.
+                let mut y = (tb.y + tb.h) as f32 + 8.0;
                 if y + ph > h as f32 {
-                    y = tb.y as f32 - ph - 6.0;
+                    y = tb.y as f32 - ph - 8.0;
                 }
-                out.push(Item::Label { text, x: r.x as f32, y, bg: t.surface, fg: t.on_surface });
+                let x = ((r.x + r.w / 2.0) as f32 - pw / 2.0).round().clamp(4.0, (w as f32 - pw - 4.0).max(4.0));
+                out.push(Item::Label {
+                    text,
+                    x,
+                    y: y.round(),
+                    bg: panel_bg(t).with_alpha(0.96),
+                    fg: t.on_surface,
+                    border: Some(t.on_surface.with_alpha(0.16)),
+                    size,
+                });
             }
         }
     }
@@ -277,7 +293,15 @@ pub fn items(s: &Scene) -> Vec<Item> {
         // Fade out when the cursor comes near, so it never hides what you are selecting.
         let near = s.cursor.is_some_and(|(_, cy)| cy as f32 > y - 60.0);
         let a = if near { 0.25 } else { 1.0 };
-        out.push(Item::Label { text: text.into(), x, y, bg: t.surface.with_alpha(a), fg: t.on_surface.with_alpha(a) });
+        out.push(Item::Label {
+            text: text.into(),
+            x,
+            y,
+            bg: t.surface.with_alpha(a),
+            fg: t.on_surface.with_alpha(a),
+            border: None,
+            size: t.font.size,
+        });
     }
     out
 }
@@ -289,8 +313,8 @@ pub fn bounds(s: &Scene, item: &Item) -> IRect {
     match item {
         Item::Selection(r) => IRect::around(*r, (t.border_width.max(0.0) as f64).max(t.handle_size as f64 / 2.0 + 1.0) + 2.0),
         Item::Hover(r) => IRect::around(*r, t.border_width.max(0.0) as f64 + 2.0),
-        Item::Label { text, x, y, .. } => {
-            let (pw, ph) = pill_size(s, text);
+        Item::Label { text, x, y, size, .. } => {
+            let (pw, ph) = pill_size_at(s, text, *size);
             IRect::around(Rect::new(*x as f64, *y as f64, pw as f64, ph as f64), 2.0)
         }
         Item::HLine(y) => IRect::new(0, *y as i32, w as i32, 1),
@@ -301,6 +325,7 @@ pub fn bounds(s: &Scene, item: &Item) -> IRect {
         }
         Item::Annot(a) => IRect::around(a.bounds(s.text), 1.0),
         Item::Caret { x, y, h, .. } => IRect::around(Rect::new(*x as f64, *y as f64, 2.0, *h as f64), 1.0),
+        Item::Outline(r) => IRect::around(*r, 3.0),
         Item::Toolbar(v) => IRect::around(v.tb.rect, 3.0),
     }
 }
@@ -428,7 +453,7 @@ fn paint_item(s: &Scene, item: &Item, tg: &mut Target, region: IRect) {
             fill(tg, *r, t.window_highlight());
             outline(tg, *r, t);
         }
-        Item::Label { text, x, y, bg, fg } => pill(s, tg, text, *x, *y, *bg, *fg),
+        Item::Label { text, x, y, bg, fg, border, size } => pill_styled(s, tg, text, *x, *y, *bg, *fg, *border, *size),
         Item::HLine(y) => {
             let w = s.size().0 as f32;
             tg.fill_rect(tg.rect(0.0, *y, w, 1.0), &paint(t.crosshair()));
@@ -444,6 +469,12 @@ fn paint_item(s: &Scene, item: &Item, tg: &mut Target, region: IRect) {
             annotate::paint(a, &mut cv, s.text, &s.backdrop.bright, s.fx);
         }
         Item::Caret { x, y, h, color } => tg.fill_rect(tg.rect(*x, *y, 1.5, *h), &paint(*color)),
+        Item::Outline(r) => {
+            let dash = tiny_skia::StrokeDash::new(vec![5.0, 4.0], 0.0);
+            let stroke = Stroke { width: 1.5, dash, ..Default::default() };
+            let path = rounded(r.x as f32, r.y as f32, r.w as f32, r.h as f32, 4.0);
+            tg.stroke_path(path, &paint(s.theme.accent), &stroke);
+        }
         Item::Toolbar(v) => toolbar(s, tg, v),
     }
 }
@@ -454,9 +485,10 @@ fn toolbar(s: &Scene, tg: &mut Target, v: &ToolbarView) {
     let r = v.tb.rect;
     let (x, y, w, h) = (r.x as f32, r.y as f32, r.w as f32, r.h as f32);
     let panel = rounded(x, y, w, h, 12.0);
-    tg.fill_path(panel.clone(), &paint(t.surface.opaque().with_alpha(0.78)));
-    tg.fill_path(panel.clone(), &paint(t.accent.with_alpha(0.14)));
-    tg.stroke_path(panel, &paint(t.accent.with_alpha(0.85)), &Stroke { width: 1.5, ..Default::default() });
+    tg.fill_path(panel.clone(), &paint(panel_bg(t).with_alpha(0.88)));
+    tg.fill_path(panel, &paint(t.accent.with_alpha(0.05)));
+    let edge = rounded(x + 0.75, y + 0.75, w - 1.5, h - 1.5, 11.25);
+    tg.stroke_path(edge, &paint(t.accent.with_alpha(0.55)), &Stroke { width: 1.5, ..Default::default() });
 
     for sx in &v.tb.seps {
         tg.fill_rect(tg.rect(*sx as f32, y + 12.0, 1.0, h - 24.0), &paint(t.on_surface.with_alpha(0.18)));
@@ -490,8 +522,9 @@ fn toolbar(s: &Scene, tg: &mut Target, v: &ToolbarView) {
             }
             _ => {
                 let active = match hit {
-                    Hit::Tool(tool) => v.tool == Some(*tool),
-                    Hit::Select => v.tool.is_none(),
+                    Hit::Tool(tool) => v.mode == Mode::Draw(*tool),
+                    Hit::Select => v.mode == Mode::Select,
+                    Hit::Move => v.mode == Mode::Move,
                     _ => false,
                 };
                 let disabled = (*hit == Hit::Undo && !v.can_undo) || (*hit == Hit::Redo && !v.can_redo);
@@ -584,6 +617,16 @@ fn icon(tg: &mut Target, hit: Hit, cx: f32, cy: f32, c: Color) {
             tg.stroke_path(pb.finish(), &p, &line);
             tg.stroke_path(seg(&[(-2.5 * m, -8.0), (-6.5 * m, -4.0), (-2.5 * m, 0.0)]), &p, &line);
         }
+        Hit::Move => {
+            // Four-way arrow.
+            tg.stroke_path(seg(&[(0.0, -8.0), (0.0, 8.0)]), &p, &line);
+            tg.stroke_path(seg(&[(-8.0, 0.0), (8.0, 0.0)]), &p, &line);
+            for (dx, dy) in [(0.0f32, -1.0f32), (0.0, 1.0), (-1.0, 0.0), (1.0, 0.0)] {
+                let (tx, ty) = (8.0 * dx, 8.0 * dy);
+                let (px, py) = (-dy * 3.0, dx * 3.0);
+                tg.stroke_path(seg(&[(tx - dx * 3.0 + px, ty - dy * 3.0 + py), (tx, ty), (tx - dx * 3.0 - px, ty - dy * 3.0 - py)]), &p, &line);
+            }
+        }
         Hit::Select => {
             // Selection-corner brackets, like the frame and the app icon.
             for (sx, sy) in [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
@@ -670,36 +713,80 @@ fn rounded(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
     pb.finish()
 }
 
-/// Draws a text pill with its top-left at (x, y).
+/// Dark panel colour for the toolbar, tooltips and the size pill.
+fn panel_bg(t: &Theme) -> Color {
+    t.surface.opaque().darken(0.45)
+}
+
+/// Draws a text pill with its top-left at (x, y), in the theme's font size.
 fn pill(s: &Scene, tg: &mut Target, text: &str, x: f32, y: f32, bg: Color, fg: Color) {
-    let size = s.theme.font.size;
-    let (_, asc, desc) = s.text.measure(text, size);
-    let (pw, ph) = pill_size(s, text);
+    pill_styled(s, tg, text, x, y, bg, fg, None, s.theme.font.size);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pill_styled(s: &Scene, tg: &mut Target, text: &str, x: f32, y: f32, bg: Color, fg: Color, border: Option<Color>, size: f32) {
+    let (tw, asc, desc) = s.text.measure(text, size);
+    let (pw, ph) = pill_size_at(s, text, size);
     tg.fill_path(rounded(x, y, pw, ph, s.theme.corner_radius), &paint(bg));
+    if let Some(b) = border {
+        // Inset by half the line so the border stays inside the pill's bounds.
+        let inner = rounded(x + 0.5, y + 0.5, pw - 1.0, ph - 1.0, s.theme.corner_radius);
+        tg.stroke_path(inner, &paint(b), &Stroke { width: 1.0, ..Default::default() });
+    }
     let pad_y = (ph - asc - desc) / 2.0;
     let (ox, oy) = (tg.ox, tg.oy);
-    s.text.draw(&mut tg.pm, text, x + size * 0.6, y + pad_y + asc, size, fg, ox, oy);
+    s.text.draw(&mut tg.pm, text, x + (pw - tw) / 2.0, y + pad_y + asc, size, fg, ox, oy);
 }
 
 fn pill_size(s: &Scene, text: &str) -> (f32, f32) {
-    let size = s.theme.font.size;
-    let (tw, asc, desc) = s.text.measure(text, size);
-    (tw + size * 1.2, asc + desc + size * 0.6)
+    pill_size_at(s, text, s.theme.font.size)
 }
 
-/// Label item just above `r` (or inside its top edge when there is no room above), kept
-/// within `area`.
+fn pill_size_at(s: &Scene, text: &str, size: f32) -> (f32, f32) {
+    let (tw, asc, desc) = s.text.measure(text, size);
+    ((tw + size * 1.4).round(), (asc + desc + size * 0.8).round())
+}
+
+/// Size label for `r`: above it, else below, else to its left or right, all within
+/// `area`; inside `r` only when the monitor has no room around it at all.
 fn tag(s: &Scene, text: String, r: Rect, area: Rect) -> Item {
-    let (pw, ph) = pill_size(s, &text);
-    let gap = s.theme.border_width + 4.0;
-    let top = r.y.max(area.y) as f32;
-    let mut y = top - ph - gap;
-    if y < area.y as f32 {
-        y = top + gap;
+    let t = s.theme;
+    let size = t.font.size + 3.0;
+    let (pw, ph) = pill_size_at(s, &text, size);
+    let (x, y) = place_pill(r, area, pw as f64, ph as f64, t.border_width as f64 + 5.0);
+    Item::Label {
+        text,
+        x: x.round() as f32,
+        y: y.round() as f32,
+        bg: panel_bg(t).with_alpha(0.94),
+        fg: t.accent.lighten(0.45),
+        border: Some(t.accent.with_alpha(0.9)),
+        size,
     }
-    let (ax, aw) = (area.x as f32, area.w as f32);
-    let x = (r.x as f32).clamp(ax, (ax + aw - pw).max(ax));
-    Item::Label { text, x, y, bg: s.theme.accent, fg: s.theme.on_accent }
+}
+
+/// Top-left for a `pw`×`ph` pill next to `r`, kept inside `area`.
+fn place_pill(r: Rect, area: Rect, pw: f64, ph: f64, gap: f64) -> (f64, f64) {
+    let (ax0, ay0, ax1, ay1) = (area.x, area.y, area.x + area.w, area.y + area.h);
+    let clamp_x = |x: f64| x.clamp(ax0, (ax1 - pw).max(ax0));
+    let clamp_y = |y: f64| y.clamp(ay0, (ay1 - ph).max(ay0));
+    let above = r.y - gap - ph;
+    if above >= ay0 {
+        return (clamp_x(r.x), above);
+    }
+    let below = r.y + r.h + gap;
+    if below + ph <= ay1 {
+        return (clamp_x(r.x), below);
+    }
+    let left = r.x - gap - pw;
+    if left >= ax0 {
+        return (left, clamp_y(r.y));
+    }
+    let right = r.x + r.w + gap;
+    if right + pw <= ax1 {
+        return (right, clamp_y(r.y));
+    }
+    (clamp_x(r.x + gap), clamp_y(r.y + gap))
 }
 
 struct MagnifierLayout {
@@ -939,7 +1026,7 @@ mod tests {
             let mut annotations = ed.annotations.clone();
             annotations.extend(ed.drawing.clone());
             annotations.extend(ed.typing.clone());
-            let tool_mode = ed.tool.is_some() || ed.hover.is_some();
+            let tool_mode = ed.mode != Mode::Select || ed.hover.is_some();
             Scene {
                 theme: &theme,
                 text: &text,
@@ -956,13 +1043,23 @@ mod tests {
                     toolbar: ToolbarView {
                         tb: ed.toolbar(),
                         hover: ed.hover,
-                        tool: ed.tool,
+                        mode: ed.mode,
                         swatch: ed.swatch,
                         swatches: std::iter::once(theme.accent).chain(PALETTE).collect(),
                         can_undo: ed.can_undo(),
                         can_redo: ed.can_redo(),
                     },
                     hint: ed.size_label(),
+                    outline: match (ed.mode, ed.drag) {
+                        (_, Some(crate::overlay::editor::Drag::Shape { idx, .. })) => Some(idx),
+                        (Mode::Move, _) => ed.hover_shape,
+                        _ => None,
+                    }
+                    .and_then(|i| ed.annotations.get(i))
+                    .map(|a| {
+                        let b = a.bounds(&text);
+                        Rect::new(b.x - 3.0, b.y - 3.0, b.w + 6.0, b.h + 6.0)
+                    }),
                 }),
                 fx: &fx,
             }
@@ -974,26 +1071,33 @@ mod tests {
             Box::new(|s| s.ed.hover = Some(Hit::Select)),
             Box::new(|s| {
                 s.ed.hover = None;
-                s.ed.pick(Some(Tool::Arrow));
+                s.ed.pick(Mode::Draw(Tool::Arrow));
             }),
             Box::new(move |s| s.ed.begin((400.0, 300.0), accent)),
             Box::new(|s| s.ed.draw_to((520.5, 377.25))),
             Box::new(|s| s.ed.draw_to((610.0, 420.0))),
             Box::new(|s| s.ed.end_draw()),
-            Box::new(|s| s.ed.pick(Some(Tool::Blur))),
+            Box::new(|s| s.ed.pick(Mode::Draw(Tool::Blur))),
             Box::new(move |s| s.ed.begin((700.0, 250.0), accent)),
             Box::new(|s| s.ed.draw_to((820.0, 330.0))),
             Box::new(|s| s.ed.draw_to((760.0, 300.0))),
             Box::new(|s| s.ed.end_draw()),
-            Box::new(|s| s.ed.pick(Some(Tool::Text))),
+            Box::new(|s| s.ed.pick(Mode::Draw(Tool::Text))),
             Box::new(move |s| s.ed.begin((450.0, 500.0), accent)),
             Box::new(|s| s.ed.type_char("Привет")),
             Box::new(|s| s.ed.type_char(", мир")),
             Box::new(|s| s.ed.backspace()),
-            Box::new(|s| s.ed.pick(Some(Tool::Step))),
+            Box::new(|s| s.ed.pick(Mode::Draw(Tool::Step))),
             Box::new(move |s| s.ed.begin((1000.0, 600.0), accent)),
             Box::new(|s| s.ed.undo()),
-            Box::new(|s| s.ed.pick(None)), // back to selection: crosshair + magnifier
+            Box::new(|s| s.ed.pick(Mode::Move)),
+            Box::new(|s| s.ed.hover_shape = Some(0)), // the arrow: dashed outline
+            Box::new(|s| s.ed.begin_move(0, (500.0, 360.0))),
+            Box::new(|s| s.ed.move_to((540.5, 401.25))),
+            Box::new(|s| s.ed.move_to((620.0, 460.0))),
+            Box::new(|s| s.ed.end_move()),
+            Box::new(|s| s.ed.undo()),
+            Box::new(|s| s.ed.pick(Mode::Select)), // back to selection: crosshair + magnifier
             Box::new(|s| s.cursor = Some((705.0, 280.0))), // magnifier over the blur
             Box::new(|s| s.sel = Some(Rect::from_points((350.0, 250.0), (705.0, 280.0)))),
             Box::new(|s| {
@@ -1030,6 +1134,78 @@ mod tests {
             );
             prev = cur;
         }
+    }
+
+    /// Renders an overlay frame over a real capture of the first output, for eyeballing:
+    /// `NIRISCREEN_PREVIEW=/tmp/p.png cargo test preview_frame -- --ignored`
+    #[test]
+    #[ignore]
+    fn preview_frame() {
+        use crate::overlay::editor::{Editor, Hit, PALETTE};
+        let out = std::env::var("NIRISCREEN_PREVIEW").expect("NIRISCREEN_PREVIEW=<png path>");
+        let shot = crate::capture::Screenshot::capture(false).unwrap();
+        let o = &shot.outputs[0];
+        let (w, h) = (o.logical.w as u32, o.logical.h as u32);
+        let theme = Theme::load(&crate::paths::default_theme_file()).unwrap_or_default();
+        let text = Text::load(&theme.font.family).unwrap();
+        let backdrop = Backdrop::new(o, w, h, &theme);
+        let fx = FxCache::default();
+        let mut ed = Editor::new(Rect::new(0.0, 0.0, w as f64, h as f64));
+        ed.pick(Mode::Draw(Tool::Arrow));
+        ed.begin((300.0, 420.0), theme.accent);
+        ed.draw_to((520.0, 300.0));
+        ed.end_draw();
+        ed.pick(Mode::Move);
+        ed.hover = Some(Hit::Tool(Tool::Pen));
+        let outline = ed.annotations.first().map(|a| {
+            let b = a.bounds(&text);
+            Rect::new(b.x - 3.0, b.y - 3.0, b.w + 6.0, b.h + 6.0)
+        });
+        let scene = Scene {
+            theme: &theme,
+            text: &text,
+            backdrop: &backdrop,
+            shot: o,
+            cursor: None,
+            selection: Some(Rect::new(640.0, 260.0, 520.0, 330.0)),
+            hover: None,
+            label_area: Rect::new(0.0, 0.0, w as f64, h as f64),
+            magnifier: false,
+            edit: Some(EditView {
+                annotations: ed.annotations.clone(),
+                typing: None,
+                toolbar: ToolbarView {
+                    tb: ed.toolbar(),
+                    hover: ed.hover,
+                    mode: ed.mode,
+                    swatch: ed.swatch,
+                    swatches: std::iter::once(theme.accent).chain(PALETTE).collect(),
+                    can_undo: ed.can_undo(),
+                    can_redo: ed.can_redo(),
+                },
+                hint: None,
+                outline,
+            }),
+            fx: &fx,
+        };
+        let its = items(&scene);
+        let mut pm = Pixmap::new(w, h).unwrap();
+        paint_region(&scene, &its, &mut Target { pm: pm.as_mut(), ox: 0, oy: 0 });
+        let img = crate::capture::Image { width: w, height: h, data: pm.take() };
+        std::fs::write(out, img.encode_png().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn size_pill_jumps_around_the_selection() {
+        let area = Rect::new(0.0, 0.0, 1920.0, 1080.0);
+        let (pw, ph, gap) = (90.0, 28.0, 7.0);
+        let at = |r| place_pill(r, area, pw, ph, gap);
+        assert_eq!(at(Rect::new(300.0, 200.0, 400.0, 300.0)), (300.0, 200.0 - gap - ph), "above");
+        assert_eq!(at(Rect::new(300.0, 10.0, 400.0, 300.0)), (300.0, 310.0 + gap), "no room above: below");
+        assert_eq!(at(Rect::new(1880.0, 400.0, 30.0, 30.0)).0, 1920.0 - pw, "kept on the monitor");
+        assert_eq!(at(Rect::new(300.0, 0.0, 400.0, 1080.0)), (300.0 - gap - pw, 0.0), "full height: left");
+        assert_eq!(at(Rect::new(40.0, 0.0, 400.0, 1080.0)), (440.0 + gap, 0.0), "no room left: right");
+        assert_eq!(at(area), (gap, gap), "whole monitor: inside");
     }
 
     /// `cargo test --release overlay_frame_time -- --ignored --nocapture`

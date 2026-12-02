@@ -226,7 +226,11 @@ fn arrow_head(width: f32) -> f32 {
 pub fn stroke_at(path: Path, stroke: &Stroke, ox: i32, oy: i32) -> Option<Path> {
     let b = path.bounds();
     let (ax, ay) = (b.left().floor(), b.top().floor());
-    let local = path.transform(Transform::from_translate(-ax, -ay))?;
+    let mut local = path.transform(Transform::from_translate(-ax, -ay))?;
+    // Path::stroke ignores dashing (only the pixmap's stroke_path applies it).
+    if let Some(dash) = &stroke.dash {
+        local = local.dash(dash, 1.0)?;
+    }
     let filled = local.stroke(stroke, 1.0)?;
     filled.transform(Transform::from_translate(ax - ox as f32, ay - oy as f32))
 }
