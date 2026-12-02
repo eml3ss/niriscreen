@@ -8,6 +8,7 @@ use clap::{Parser, Subcommand};
 
 use niriscreen::capture::Screenshot;
 use niriscreen::config::{self, CaptureKind, Config, Task};
+use niriscreen::geometry::Rect;
 use niriscreen::niri::binds::{self, IncludeState, NiriConfig, SyncNote};
 use niriscreen::overlay::{self, Selection};
 use niriscreen::theme::{self, Theme};
@@ -173,12 +174,21 @@ fn capture_and_process(cfg: &Config, workflow: &str, kind: CaptureKind, tasks: &
             let toolbar_on = cfg.capture.editor.then(|| niri::ipc::focused_output().ok());
             match overlay::select(shot.clone(), windows, &cfg.theme_path(), toolbar_on)? {
                 Selection::Area { rect, annotations } => {
-                    let mut img = shot.crop_global(rect)?;
-                    if !annotations.is_empty() {
+                    let img = if annotations.is_empty() {
+                        shot.crop_global(rect)?
+                    } else {
                         let theme = Theme::load(&cfg.theme_path()).unwrap_or_default();
                         let text = niriscreen::text::Text::load(&theme.font.family)?;
-                        niriscreen::annotate::apply(&mut img, &annotations, rect, &text);
-                    }
+                        // Blur reads a little around its rectangle (as on the overlay), so
+                        // annotate a slightly larger capture and cut the selection out of it.
+                        let pad = niriscreen::annotate::context_margin(&annotations);
+                        let outer = Rect::new(rect.x - pad, rect.y - pad, rect.w + 2.0 * pad, rect.h + 2.0 * pad);
+                        let outer = shot.bounds().and_then(|b| outer.intersect(&b)).unwrap_or(rect);
+                        let mut big = shot.crop_global(outer)?;
+                        niriscreen::annotate::apply(&mut big, &annotations, outer, &text);
+                        let s = big.width as f64 / outer.w;
+                        big.crop(Rect::new((rect.x - outer.x) * s, (rect.y - outer.y) * s, rect.w * s, rect.h * s))?
+                    };
                     pipeline::save_last_region(&pipeline::LastRegion { output: None, rect })?;
                     img
                 }

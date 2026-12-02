@@ -5,7 +5,9 @@
 //! (physical pixels, `scale` > 1 on HiDPI), so what you see is what gets saved.
 //!
 //! Blur and pixelate sample the original screenshot, not what was drawn before them, so a
-//! patch looks the same however the screen is repainted.
+//! patch looks the same however the screen is repainted. Pixelate reads only its own
+//! rectangle; blur also reads a little around it ([`context_margin`]), like a blur of the
+//! whole picture shown through the rectangle.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -283,6 +285,10 @@ impl Canvas<'_, '_> {
 }
 
 /// Blurred / pixelated patches, keyed by what they were computed from.
+///
+/// Blur is computed for the whole source once per strength, so drawing, resizing and
+/// moving a blur rectangle only crops from it. Pixelate depends on where the rectangle
+/// starts (its block grid) and is cheap, so it is computed per rectangle.
 #[derive(Default)]
 pub struct FxCache {
     entries: RefCell<Vec<(FxKey, Rc<Patch>)>>,
@@ -290,6 +296,9 @@ pub struct FxCache {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FxKey {
+    /// Which source (its pixel buffer's address and size): one cache serves all outputs.
+    src: (usize, u32, u32),
+    /// Area the patch covers, in source pixels.
     x: i32,
     y: i32,
     w: i32,
@@ -298,9 +307,18 @@ struct FxKey {
     pixelate: bool,
 }
 
-/// BGRA pixels of a patch at (`key.x`, `key.y`) of the source.
+impl FxKey {
+    fn new(src: &Pixmap, area: [i32; 4], strength: i32, pixelate: bool) -> Self {
+        let [x, y, w, h] = area;
+        Self { src: (src.data().as_ptr() as usize, src.width(), src.height()), x, y, w, h, strength, pixelate }
+    }
+}
+
+/// BGRA pixels of the patch's area (`key.x`, `key.y`, `key.w`, `key.h`) of the source,
+/// or with `block` > 1 one value per `block`×`block` square of it.
 struct Patch {
     data: Vec<u8>,
+    block: i32,
 }
 
 impl FxCache {
@@ -310,12 +328,29 @@ impl FxCache {
         }
         let p = Rc::new(make());
         let mut e = self.entries.borrow_mut();
-        if e.len() >= 24 {
+        // Whole-source blurs are big: keep a few (outputs × recent strengths).
+        if e.len() >= 8 {
             e.remove(0);
         }
         e.push((key, p.clone()));
         p
     }
+}
+
+/// Blur radius in pixels for a blur `strength` (the tool size in pixels).
+fn blur_radius(strength: i32) -> usize {
+    (strength as usize / 2).max(1)
+}
+
+/// How far (in annotation units) blur reads around its rectangle. Burning annotations
+/// into a capture needs this much of the picture around it to look like the overlay.
+pub fn context_margin(annotations: &[Annotation]) -> f64 {
+    annotations
+        .iter()
+        .filter(|a| matches!(a.shape, Shape::Blur { .. }))
+        // Three box passes of radius size/2 reach 1.5 × size; a little extra for rounding.
+        .map(|a| (a.size as f64 * 1.5).ceil() + 2.0)
+        .fold(0.0, f64::max)
 }
 
 /// Draws one annotation. `source` is the untouched picture (same pixel grid as the
@@ -388,9 +423,13 @@ pub fn paint(a: &Annotation, cv: &mut Canvas, text: &Text, source: &Pixmap, fx: 
                 return;
             }
             let strength = ((s * cv.scale).round() as i32).max(2);
-            let key = FxKey { x: x0, y: y0, w: x1 - x0, h: y1 - y0, strength, pixelate };
-            let patch = fx.get(key, || effect(source, key));
-            blit_patch(cv.pm, &patch, key, cv.ox, cv.oy);
+            let key = if pixelate {
+                FxKey::new(source, [x0, y0, x1 - x0, y1 - y0], strength, true)
+            } else {
+                FxKey::new(source, [0, 0, source.width() as i32, source.height() as i32], strength, false)
+            };
+            let patch = fx.get(key, || if pixelate { pixelated(source, key) } else { blurred(source, key) });
+            blit_patch(cv.pm, &patch, key, [x0, y0, x1, y1], cv.ox, cv.oy);
         }
     }
 }
@@ -433,9 +472,137 @@ fn luminance(c: Color) -> f32 {
     (0.2126 * c.r as f32 + 0.7152 * c.g as f32 + 0.0722 * c.b as f32) / 255.0
 }
 
-/// Blur (three box passes ≈ Gaussian) or pixelate a source rectangle. Only pixels inside
-/// the rectangle are read, so the result does not depend on its surroundings.
-fn effect(src: &Pixmap, k: FxKey) -> Patch {
+/// Splits `rows` rows of `stride` bytes into bands and runs `f(first_row, band)` on each
+/// band in parallel.
+fn par_rows(dst: &mut [u8], stride: usize, rows: usize, f: impl Fn(usize, &mut [u8]) + Sync) {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16);
+    // Small jobs are not worth a thread.
+    let per = rows.div_ceil(threads).max((1 << 16) / stride.max(1) + 1);
+    if per >= rows {
+        return f(0, &mut dst[..rows * stride]);
+    }
+    std::thread::scope(|s| {
+        for (i, band) in dst[..rows * stride].chunks_mut(per * stride).enumerate() {
+            let f = &f;
+            s.spawn(move || f(i * per, band));
+        }
+    });
+}
+
+/// Gaussian-like blur (three box passes) of the key's area of the source, edges clamped.
+fn blurred(src: &Pixmap, k: FxKey) -> Patch {
+    let (w, h) = (k.w as usize, k.h as usize);
+    let mut a = crop_bytes(src, k);
+    let mut b = vec![0u8; a.len()];
+    let r = blur_radius(k.strength);
+    let inv = (1u32 << 16) / (2 * r as u32 + 1);
+    for _ in 0..3 {
+        par_rows(&mut b, w * 4, h, |y0, band| box_rows(&a, band, y0, w, r, inv));
+        par_rows(&mut a, w * 4, h, |y0, band| box_cols(&b, band, y0, w, h, r, inv));
+    }
+    Patch { data: a, block: 1 }
+}
+
+/// Horizontal box pass over the rows of `band` (starting at row `y0`), edges clamped.
+fn box_rows(src: &[u8], band: &mut [u8], y0: usize, w: usize, r: usize, inv: u32) {
+    let get = |row: &[u8], x: usize| -> [u32; 4] {
+        let p: [u8; 4] = row[x * 4..x * 4 + 4].try_into().unwrap();
+        p.map(u32::from)
+    };
+    let put = |out: &mut [u8], x: usize, sum: &[u32; 4]| {
+        let p: &mut [u8; 4] = (&mut out[x * 4..x * 4 + 4]).try_into().unwrap();
+        *p = sum.map(|v| ((v * inv) >> 16) as u8);
+    };
+    let step = |sum: &mut [u32; 4], inn: [u32; 4], gone: [u32; 4]| {
+        for c in 0..4 {
+            sum[c] = sum[c] + inn[c] - gone[c];
+        }
+    };
+    for (n, out) in band.chunks_exact_mut(w * 4).enumerate() {
+        let row = &src[(y0 + n) * w * 4..(y0 + n + 1) * w * 4];
+        let (first, last) = (get(row, 0), get(row, w - 1));
+        let mut sum = [0u32; 4];
+        for j in 0..=2 * r {
+            step(&mut sum, get(row, j.saturating_sub(r).min(w - 1)), [0; 4]);
+        }
+        // Pixels whose window is clamped on either side, then the unclamped middle.
+        let lo = (r + 1).min(w);
+        let hi = w.saturating_sub(r + 1).max(lo);
+        for x in 0..lo {
+            put(out, x, &sum);
+            let inn = if x + r + 1 < w { get(row, x + r + 1) } else { last };
+            step(&mut sum, inn, if x >= r { get(row, x - r) } else { first });
+        }
+        for x in lo..hi {
+            put(out, x, &sum);
+            step(&mut sum, get(row, x + r + 1), get(row, x - r));
+        }
+        for x in hi..w {
+            put(out, x, &sum);
+            step(&mut sum, last, get(row, x.saturating_sub(r)));
+        }
+    }
+}
+
+/// Vertical box pass for the rows of `band` (starting at row `y0`): running sums of whole
+/// rows, so the inner loops run over contiguous memory.
+fn box_cols(src: &[u8], band: &mut [u8], y0: usize, w: usize, h: usize, r: usize, inv: u32) {
+    let stride = w * 4;
+    let row = |y: usize| &src[y.min(h - 1) * stride..(y.min(h - 1) + 1) * stride];
+    let mut sum = vec![0u32; stride];
+    for j in 0..=2 * r {
+        for (s, &v) in sum.iter_mut().zip(row((y0 + j).saturating_sub(r))) {
+            *s += v as u32;
+        }
+    }
+    for (n, out) in band.chunks_exact_mut(stride).enumerate() {
+        let y = y0 + n;
+        for (o, &s) in out.iter_mut().zip(&sum) {
+            *o = ((s * inv) >> 16) as u8;
+        }
+        let (inn, gone) = (row(y + r + 1), row(y.saturating_sub(r)));
+        for ((s, &i), &g) in sum.iter_mut().zip(inn).zip(gone) {
+            *s = *s + i as u32 - g as u32;
+        }
+    }
+}
+
+/// Pixelates the key's area: blocks of `strength` pixels from its top-left corner, each the
+/// average of its pixels. Only pixels inside the area are read. The patch holds one BGRA
+/// value per block; [`blit_patch`] spreads them out.
+fn pixelated(src: &Pixmap, k: FxKey) -> Patch {
+    let (w, h, b) = (k.w as usize, k.h as usize, k.strength as usize);
+    let (cols, rows) = (w.div_ceil(b), h.div_ceil(b));
+    let sw = src.width() as usize;
+    let mut data = vec![0u8; cols * rows * 4];
+    par_rows(&mut data, cols * 4, rows, |r0, band| {
+        let mut sums = vec![[0u32; 4]; cols];
+        for (n, out) in band.chunks_exact_mut(cols * 4).enumerate() {
+            let (y0, y1) = ((r0 + n) * b, ((r0 + n + 1) * b).min(h));
+            sums.fill([0; 4]);
+            for y in y0..y1 {
+                let s0 = ((k.y as usize + y) * sw + k.x as usize) * 4;
+                for (s, seg) in sums.iter_mut().zip(src.data()[s0..s0 + w * 4].chunks(b * 4)) {
+                    for p in seg.chunks_exact(4) {
+                        for c in 0..4 {
+                            s[c] += p[c] as u32;
+                        }
+                    }
+                }
+            }
+            for (i, (s, o)) in sums.iter().zip(out.chunks_exact_mut(4)).enumerate() {
+                let n = (b.min(w - i * b) * (y1 - y0)) as u32;
+                for c in 0..4 {
+                    o[c] = (s[c] / n) as u8;
+                }
+            }
+        }
+    });
+    Patch { data, block: b as i32 }
+}
+
+/// The key's area of the source, as tightly packed BGRA rows.
+fn crop_bytes(src: &Pixmap, k: FxKey) -> Vec<u8> {
     let (w, h) = (k.w as usize, k.h as usize);
     let sw = src.width() as usize;
     let mut data = vec![0u8; w * h * 4];
@@ -443,79 +610,41 @@ fn effect(src: &Pixmap, k: FxKey) -> Patch {
         let s0 = ((k.y as usize + row) * sw + k.x as usize) * 4;
         data[row * w * 4..(row + 1) * w * 4].copy_from_slice(&src.data()[s0..s0 + w * 4]);
     }
-    if k.pixelate {
-        let b = k.strength as usize;
-        for by in (0..h).step_by(b) {
-            for bx in (0..w).step_by(b) {
-                let (bw, bh) = (b.min(w - bx), b.min(h - by));
-                let mut sum = [0u32; 4];
-                for y in by..by + bh {
-                    for x in bx..bx + bw {
-                        let i = (y * w + x) * 4;
-                        for c in 0..4 {
-                            sum[c] += data[i + c] as u32;
-                        }
-                    }
-                }
-                let n = (bw * bh) as u32;
-                let avg = sum.map(|v| (v / n) as u8);
-                for y in by..by + bh {
-                    for x in bx..bx + bw {
-                        let i = (y * w + x) * 4;
-                        data[i..i + 4].copy_from_slice(&avg);
-                    }
-                }
-            }
-        }
-    } else {
-        let r = (k.strength as usize / 2).max(1);
-        let mut tmp = vec![0u8; data.len()];
-        for _ in 0..3 {
-            box_pass(&data, &mut tmp, w, h, r, true);
-            box_pass(&tmp, &mut data, w, h, r, false);
-        }
-    }
-    Patch { data }
+    data
 }
 
-/// One box-blur pass along rows (`horizontal`) or columns, edges clamped.
-fn box_pass(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize, horizontal: bool) {
-    let (len, lines) = if horizontal { (w, h) } else { (h, w) };
-    let idx = |line: usize, i: usize| if horizontal { (line * w + i) * 4 } else { (i * w + line) * 4 };
-    let span = (2 * r + 1) as u32;
-    for line in 0..lines {
-        let mut sum = [0u32; 4];
-        for j in 0..=2 * r {
-            let i = idx(line, j.saturating_sub(r).min(len - 1));
-            for c in 0..4 {
-                sum[c] += src[i + c] as u32;
-            }
-        }
-        for i in 0..len {
-            let o = idx(line, i);
-            for c in 0..4 {
-                dst[o + c] = (sum[c] / span) as u8;
-            }
-            let out = idx(line, i.saturating_sub(r));
-            let inn = idx(line, (i + r + 1).min(len - 1));
-            for c in 0..4 {
-                sum[c] = sum[c] + src[inn + c] as u32 - src[out + c] as u32;
-            }
-        }
-    }
-}
-
-fn blit_patch(pm: &mut PixmapMut, p: &Patch, k: FxKey, ox: i32, oy: i32) {
+/// Copies the `clip` part (`[x0, y0, x1, y1]` in source pixels) of a patch onto the canvas.
+fn blit_patch(pm: &mut PixmapMut, p: &Patch, k: FxKey, clip: [i32; 4], ox: i32, oy: i32) {
     let (tw, th) = (pm.width() as i32, pm.height() as i32);
-    let x0 = (k.x - ox).max(0);
-    let y0 = (k.y - oy).max(0);
-    let x1 = (k.x + k.w - ox).min(tw);
-    let y1 = (k.y + k.h - oy).min(th);
+    let x0 = (clip[0].max(k.x) - ox).max(0);
+    let y0 = (clip[1].max(k.y) - oy).max(0);
+    let x1 = (clip[2].min(k.x + k.w) - ox).min(tw);
+    let y1 = (clip[3].min(k.y + k.h) - oy).min(th);
     if x1 <= x0 || y1 <= y0 {
         return;
     }
-    let n = (x1 - x0) as usize * 4;
     let data = pm.data_mut();
+    if p.block > 1 {
+        let (b, cols) = (p.block, (k.w + p.block - 1) / p.block);
+        for y in y0..y1 {
+            let brow = ((y + oy - k.y) / b * cols) as usize;
+            let mut x = x0;
+            while x < x1 {
+                // One run of pixels inside the same block.
+                let bx = (x + ox - k.x) / b;
+                let end = (k.x + (bx + 1) * b - ox).min(x1);
+                let s = (brow + bx as usize) * 4;
+                let v: [u8; 4] = p.data[s..s + 4].try_into().unwrap();
+                let d = ((y * tw + x) * 4) as usize;
+                for px in data[d..d + (end - x) as usize * 4].chunks_exact_mut(4) {
+                    px.copy_from_slice(&v);
+                }
+                x = end;
+            }
+        }
+        return;
+    }
+    let n = (x1 - x0) as usize * 4;
     for y in y0..y1 {
         let s = (((y + oy - k.y) * k.w + (x0 + ox - k.x)) * 4) as usize;
         let d = ((y * tw + x0) * 4) as usize;
@@ -580,5 +709,26 @@ mod tests {
         let edge = img.pixel(20, 30).unwrap(); // x = (110-100)*2, on the left edge
         assert!(edge[2] > 200 && edge[0] < 60, "red stroke at the left edge, got {edge:?}");
         assert_eq!(img.pixel(50, 30).unwrap()[3], 0, "inside stays empty");
+    }
+
+    #[test]
+    fn blur_in_a_capture_matches_the_overlay() {
+        // The overlay blurs with the whole screen around; a capture of a selection gets
+        // the context margin around it and must come out the same.
+        let text = Text::load("sans-serif").unwrap();
+        let screen = image(200, 120);
+        let mut a = Annotation::start(Tool::Blur, (50.0, 30.0), Color::rgb(0, 0, 0), 12.0);
+        a.drag_to((120.0, 90.0));
+        let full = Rect::new(0.0, 0.0, 200.0, 120.0);
+        let mut overlay = screen.clone();
+        apply(&mut overlay, std::slice::from_ref(&a), full, &text);
+
+        let sel = Rect::new(60.0, 40.0, 100.0, 60.0); // cuts through the blur
+        let pad = context_margin(std::slice::from_ref(&a));
+        let outer = Rect::new(sel.x - pad, sel.y - pad, sel.w + 2.0 * pad, sel.h + 2.0 * pad).intersect(&full).unwrap();
+        let mut big = screen.crop(outer).unwrap();
+        apply(&mut big, std::slice::from_ref(&a), outer, &text);
+        let got = big.crop(Rect::new(sel.x - outer.x, sel.y - outer.y, sel.w, sel.h)).unwrap();
+        assert!(got.data == overlay.crop(sel).unwrap().data, "capture differs from the overlay");
     }
 }
