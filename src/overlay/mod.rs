@@ -30,7 +30,8 @@ use smithay_client_toolkit::{
         slot::{Buffer, SlotPool},
     },
 };
-use tiny_skia::Pixmap;
+use std::collections::VecDeque;
+use tiny_skia::{Pixmap, PixmapMut};
 use wayland_client::{
     Connection, QueueHandle,
     globals::registry_queue_init,
@@ -41,7 +42,7 @@ use crate::capture::Screenshot;
 use crate::geometry::Rect;
 use crate::niri::ipc::Window;
 use crate::theme::{Theme, watch};
-use render::{Backdrop, Scene};
+use render::{Backdrop, IRect, Item, Scene, Target};
 use text::Text;
 
 #[derive(Debug)]
@@ -58,6 +59,13 @@ const BTN_RIGHT: u32 = 0x111;
 /// Movement (logical px) below which a press-release is a click, not a drag.
 const CLICK_SLOP: f64 = 4.0;
 
+/// A reusable shm buffer and the frame number its contents show.
+struct SurfBuf {
+    buf: Buffer,
+    /// None: contents unknown (new, or invalidated by a theme change).
+    drawn: Option<u64>,
+}
+
 struct Surf {
     output: String,
     shot: usize,
@@ -68,8 +76,51 @@ struct Surf {
     dirty: bool,
     frame_pending: bool,
     backdrop: Option<Backdrop>,
-    frame: Option<Pixmap>,
-    buffer: Option<Buffer>,
+    /// 2–3 buffers in rotation. Reusing them lets the compositor keep its textures and
+    /// upload only damaged areas, instead of a fresh 8 MB buffer every frame.
+    bufs: Vec<SurfBuf>,
+    frame_no: u64,
+    /// Damage of the last few committed frames, to bring an older buffer up to date.
+    history: VecDeque<(u64, Vec<IRect>)>,
+    /// Items (and their bounds) of the last committed frame; None repaints everything.
+    painted: Option<(Vec<Item>, Vec<IRect>)>,
+}
+
+impl Surf {
+    /// Forgets what is on screen: the next frame is painted in full.
+    fn invalidate(&mut self) {
+        self.painted = None;
+        for b in &mut self.bufs {
+            b.drawn = None;
+        }
+    }
+}
+
+struct Stats {
+    since: std::time::Instant,
+    frames: u32,
+    damaged_px: i64,
+    surface_px: i64,
+    paint_time: std::time::Duration,
+}
+
+impl Stats {
+    fn frame(&mut self, damaged: i64, surface: i64, took: std::time::Duration) {
+        self.frames += 1;
+        self.damaged_px += damaged;
+        self.surface_px += surface;
+        self.paint_time += took;
+        let el = self.since.elapsed();
+        if el.as_secs_f64() >= 1.0 {
+            eprintln!(
+                "niriscreen: {:.0} frames/s, {:.1}% of the surface per frame, {:.3} ms paint per frame",
+                self.frames as f64 / el.as_secs_f64(),
+                self.damaged_px as f64 * 100.0 / self.surface_px.max(1) as f64,
+                self.paint_time.as_secs_f64() * 1000.0 / self.frames.max(1) as f64
+            );
+            *self = Stats { since: std::time::Instant::now(), frames: 0, damaged_px: 0, surface_px: 0, paint_time: Default::default() };
+        }
+    }
 }
 
 struct App {
@@ -94,6 +145,9 @@ struct App {
     reload_tx: Option<calloop::channel::Sender<()>>,
     text: Text,
     magnifier: bool,
+
+    /// `NIRISCREEN_DEBUG=1`: committed frames and damaged area, printed once a second.
+    stats: Option<Stats>,
 
     /// (surface index, x, y)
     cursor: Option<(usize, f64, f64)>,
@@ -136,6 +190,13 @@ pub fn select(shot: Arc<Screenshot>, windows: Vec<Window>, theme_path: &Path) ->
         reload_tx: None,
         text,
         magnifier: true,
+        stats: std::env::var_os("NIRISCREEN_DEBUG").map(|_| Stats {
+            since: std::time::Instant::now(),
+            frames: 0,
+            damaged_px: 0,
+            surface_px: 0,
+            paint_time: Default::default(),
+        }),
         cursor: None,
         drag: None,
         result: None,
@@ -163,8 +224,10 @@ pub fn select(shot: Arc<Screenshot>, windows: Vec<Window>, theme_path: &Path) ->
             dirty: true,
             frame_pending: false,
             backdrop: None,
-            frame: None,
-            buffer: None,
+            bufs: Vec::new(),
+            frame_no: 0,
+            history: VecDeque::new(),
+            painted: None,
         });
     }
     if app.surfaces.is_empty() {
@@ -269,6 +332,7 @@ impl App {
         Some(Rect::from_points((sx, sy), (x, y)))
     }
 
+    /// Paints and commits one output if anything on it changed since the last frame.
     fn draw(&mut self, idx: usize) {
         let s = &self.surfaces[idx];
         if !s.configured || s.width == 0 || s.height == 0 {
@@ -279,49 +343,107 @@ impl App {
             return;
         }
         let (w, h) = (s.width, s.height);
-        let shot = &self.shot.outputs[s.shot];
+        let full = IRect::new(0, 0, w as i32, h as i32);
 
-        if self.surfaces[idx].backdrop.is_none() {
-            self.surfaces[idx].backdrop = Some(Backdrop::new(shot, w, h, &self.theme));
-        }
-        let mut frame = match self.surfaces[idx].frame.take() {
-            Some(f) if f.width() == w && f.height() == h => f,
-            _ => Pixmap::new(w, h).unwrap(),
+        // Taken out for the duration of the frame, so the scene can borrow it while the
+        // surface state is updated.
+        let backdrop = match self.surfaces[idx].backdrop.take() {
+            Some(b) => b,
+            None => {
+                self.surfaces[idx].invalidate();
+                Backdrop::new(&self.shot.outputs[self.surfaces[idx].shot], w, h, &self.theme)
+            }
         };
-
         let cursor = self.cursor.filter(|c| c.0 == idx).map(|c| (c.1, c.2));
+        let selection = self.selection(idx);
+        let hover = self.hover(idx).cloned();
+        let shot = self.shot.clone();
         let scene = Scene {
             theme: &self.theme,
             text: &self.text,
-            backdrop: self.surfaces[idx].backdrop.as_ref().unwrap(),
-            shot,
+            backdrop: &backdrop,
+            shot: &shot.outputs[self.surfaces[idx].shot],
             cursor,
-            selection: self.selection(idx),
-            hover: self.hover(idx),
+            selection,
+            hover: hover.as_ref(),
             magnifier: self.magnifier,
         };
-        render::draw(&scene, &mut frame);
+        let t0 = std::time::Instant::now();
+        let items = render::items(&scene);
 
-        let stride = w as i32 * 4;
-        let (buffer, canvas) = match self.pool.create_buffer(w as i32, h as i32, stride, wl_shm::Format::Argb8888) {
-            Ok(b) => b,
-            Err(e) => {
-                eprintln!("niriscreen: buffer: {e}");
-                return;
-            }
+        let surf = &mut self.surfaces[idx];
+        let damage = match &surf.painted {
+            None => vec![full],
+            Some((prev, prev_bounds)) => render::normalize(&render::damage(&scene, prev, prev_bounds, &items), w, h),
         };
-        canvas.copy_from_slice(frame.data());
+        if damage.is_empty() {
+            // Nothing moved on this output: no repaint, no commit, no upload.
+            surf.dirty = false;
+            surf.backdrop = Some(backdrop);
+            return;
+        }
+        surf.frame_no += 1;
+        let frame_no = surf.frame_no;
+        surf.history.push_back((frame_no, damage.clone()));
+        while surf.history.len() > 8 {
+            surf.history.pop_front();
+        }
 
-        let s = &mut self.surfaces[idx];
-        let surface = s.layer.wl_surface();
-        surface.damage_buffer(0, 0, w as i32, h as i32);
+        // A buffer the compositor is not reading from, or a new one.
+        let pool = &mut self.pool;
+        let free = surf.bufs.iter().position(|b| b.buf.canvas(pool).is_some());
+        let bi = match free {
+            Some(i) => i,
+            None => match pool.create_buffer(w as i32, h as i32, w as i32 * 4, wl_shm::Format::Argb8888) {
+                Ok((buf, _)) => {
+                    surf.bufs.push(SurfBuf { buf, drawn: None });
+                    surf.bufs.len() - 1
+                }
+                Err(e) => {
+                    eprintln!("niriscreen: buffer: {e}");
+                    surf.backdrop = Some(backdrop);
+                    return;
+                }
+            },
+        };
+
+        // Bring that buffer from the frame it shows up to this one.
+        let region = match surf.bufs[bi].drawn {
+            Some(f) if surf.history.front().is_some_and(|(first, _)| *first <= f + 1) => {
+                let since: Vec<IRect> =
+                    surf.history.iter().filter(|(n, _)| *n > f).flat_map(|(_, r)| r.iter().copied()).collect();
+                render::normalize(&since, w, h)
+            }
+            _ => vec![full],
+        };
+        let canvas = surf.bufs[bi].buf.canvas(pool).expect("buffer checked free above");
+        if region == [full] {
+            let pm = PixmapMut::from_bytes(canvas, w, h).expect("buffer size");
+            render::paint_region(&scene, &items, &mut Target { pm, ox: 0, oy: 0 });
+        } else {
+            for r in &region {
+                let mut part = Pixmap::new(r.w as u32, r.h as u32).expect("region size");
+                render::paint_region(&scene, &items, &mut Target { pm: part.as_mut(), ox: r.x, oy: r.y });
+                render::blit(&part, canvas, w, *r);
+            }
+        }
+
+        let surface = surf.layer.wl_surface();
+        for r in &damage {
+            surface.damage_buffer(r.x, r.y, r.w, r.h);
+        }
         surface.frame(&self.qh, surface.clone());
-        buffer.attach_to(surface).ok();
-        s.layer.commit();
-        s.buffer = Some(buffer);
-        s.frame = Some(frame);
-        s.frame_pending = true;
-        s.dirty = false;
+        surf.bufs[bi].buf.attach_to(surface).ok();
+        surf.layer.commit();
+        surf.bufs[bi].drawn = Some(frame_no);
+        let bounds = items.iter().map(|i| render::bounds(&scene, i)).collect();
+        surf.painted = Some((items, bounds));
+        surf.frame_pending = true;
+        surf.dirty = false;
+        surf.backdrop = Some(backdrop);
+        if let Some(st) = &mut self.stats {
+            st.frame(damage.iter().map(IRect::area).sum(), w as i64 * h as i64, t0.elapsed());
+        }
     }
 
     fn finish_click(&mut self, idx: usize, x: f64, y: f64) {

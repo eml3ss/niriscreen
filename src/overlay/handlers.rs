@@ -167,6 +167,8 @@ impl LayerShellHandler for App {
         let (w, h) = cfg.new_size;
         if (w, h) != (s.width, s.height) {
             s.backdrop = None;
+            s.bufs.clear();
+            s.painted = None;
         }
         s.width = w;
         s.height = h;

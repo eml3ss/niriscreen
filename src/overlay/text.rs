@@ -1,16 +1,42 @@
 //! Single-line text rendering with ab_glyph, font picked through fontconfig.
+//!
+//! Glyphs are rasterised once per (glyph, size, quarter-pixel offset) and cached, so labels
+//! that change every frame (selection size, magnifier readout) cost a few blits.
+//! Positions are laid out from the start of the string and split into a whole-pixel part
+//! and a quantised fraction, which makes the output independent of which part of the
+//! surface is being repainted (damage tracking needs pixel-identical results).
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::process::Command;
+use std::rc::Rc;
 
-use ab_glyph::{Font, FontVec, PxScale, ScaleFont, point};
+use ab_glyph::{Font, FontVec, GlyphId, PxScale, ScaleFont, point};
 use anyhow::{Context, Result};
-use tiny_skia::Pixmap;
+use tiny_skia::PixmapMut;
 
 use crate::theme::Color;
+
+/// Sub-pixel positions per pixel.
+const SUBPIXEL: f32 = 4.0;
+
+struct Raster {
+    left: i32,
+    top: i32,
+    w: usize,
+    h: usize,
+    coverage: Vec<u8>,
+}
+
+type Key = (GlyphId, u32, u8, u8);
 
 pub struct Text {
     font: FontVec,
     family: String,
+    cache: RefCell<HashMap<Key, Option<Rc<Raster>>>>,
+    /// Text widths are asked for several times per frame (layout, bounds, painting);
+    /// kerning lookups make that the slow part for the long hint line.
+    widths: RefCell<HashMap<(String, u32), (f32, f32, f32)>>,
 }
 
 /// Fallbacks for when `fc-match` is unavailable.
@@ -20,6 +46,13 @@ const FALLBACK_FONTS: &[&str] = &[
     "/usr/share/fonts/dejavu/DejaVuSans.ttf",
     "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
 ];
+
+/// Whole pixel and quantised fraction (0..SUBPIXEL) of a coordinate.
+fn split(v: f32) -> (i32, u8) {
+    let base = v.floor();
+    let q = ((v - base) * SUBPIXEL).round();
+    if q >= SUBPIXEL { (base as i32 + 1, 0) } else { (base as i32, q as u8) }
+}
 
 impl Text {
     pub fn load(family: &str) -> Result<Text> {
@@ -34,7 +67,7 @@ impl Text {
         for path in candidates {
             let Ok(bytes) = std::fs::read(&path) else { continue };
             if let Ok(font) = FontVec::try_from_vec(bytes) {
-                return Ok(Text { font, family: family.into() });
+                return Ok(Text { font, family: family.into(), cache: RefCell::default(), widths: RefCell::default() });
             }
         }
         None.context(format!("no usable font for `{family}`"))
@@ -46,6 +79,20 @@ impl Text {
 
     /// (width, ascent, descent) of `text` at `size` px.
     pub fn measure(&self, text: &str, size: f32) -> (f32, f32, f32) {
+        let key = (text.to_string(), size.to_bits());
+        if let Some(m) = self.widths.borrow().get(&key) {
+            return *m;
+        }
+        let m = self.measure_uncached(text, size);
+        let mut widths = self.widths.borrow_mut();
+        if widths.len() > 4096 {
+            widths.clear(); // magnifier readouts are endless; keep it bounded
+        }
+        widths.insert(key, m);
+        m
+    }
+
+    fn measure_uncached(&self, text: &str, size: f32) -> (f32, f32, f32) {
         let sf = self.font.as_scaled(PxScale::from(size));
         let mut w = 0.0;
         let mut prev = None;
@@ -60,37 +107,72 @@ impl Text {
         (w, sf.ascent(), -sf.descent())
     }
 
-    /// Draws with the baseline at `y`. `pixmap` is BGRA-premultiplied (see render.rs).
-    pub fn draw(&self, pm: &mut Pixmap, text: &str, x: f32, y: f32, size: f32, color: Color) {
+    fn raster(&self, id: GlyphId, size: f32, qx: u8, qy: u8) -> Option<Rc<Raster>> {
+        let key = (id, size.to_bits(), qx, qy);
+        if let Some(r) = self.cache.borrow().get(&key) {
+            return r.clone();
+        }
+        let glyph = id.with_scale_and_position(PxScale::from(size), point(qx as f32 / SUBPIXEL, qy as f32 / SUBPIXEL));
+        let raster = self.font.outline_glyph(glyph).map(|outline| {
+            let b = outline.px_bounds();
+            let (w, h) = (b.width() as usize, b.height() as usize);
+            let mut coverage = vec![0u8; w * h];
+            outline.draw(|x, y, c| {
+                let i = y as usize * w + x as usize;
+                if i < coverage.len() {
+                    coverage[i] = (c.clamp(0.0, 1.0) * 255.0).round() as u8;
+                }
+            });
+            Rc::new(Raster { left: b.min.x as i32, top: b.min.y as i32, w, h, coverage })
+        });
+        self.cache.borrow_mut().insert(key, raster.clone());
+        raster
+    }
+
+    /// Draws with the baseline at (`x`, `y`) in surface coordinates, into a pixmap whose
+    /// top-left is at (`ox`, `oy`) of the surface. The pixmap is BGRA-premultiplied.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw(&self, pm: &mut PixmapMut, text: &str, x: f32, y: f32, size: f32, color: Color, ox: i32, oy: i32) {
         let sf = self.font.as_scaled(PxScale::from(size));
         let (w, h) = (pm.width() as i32, pm.height() as i32);
         let data = pm.data_mut();
-        let mut pen = x;
+        let (iy, qy) = split(y);
+        let alpha = color.a as f32 / 255.0;
+        let mut pen = 0.0f32; // relative to `x`, so rounding never depends on the offset
         let mut prev = None;
         for c in text.chars() {
             let id = sf.glyph_id(c);
             if let Some(p) = prev {
                 pen += sf.kern(p, id);
             }
-            let glyph = id.with_scale_and_position(sf.scale(), point(pen, y));
+            let (ix, qx) = split(x + pen);
             pen += sf.h_advance(id);
             prev = Some(id);
-            let Some(outline) = self.font.outline_glyph(glyph) else { continue };
-            let b = outline.px_bounds();
-            outline.draw(|gx, gy, cov| {
-                let px = b.min.x as i32 + gx as i32;
-                let py = b.min.y as i32 + gy as i32;
-                if px < 0 || py < 0 || px >= w || py >= h {
-                    return;
+            let Some(g) = self.raster(id, size, qx, qy) else { continue };
+            let (gx0, gy0) = (ix + g.left - ox, iy + g.top - oy);
+            for row in 0..g.h as i32 {
+                let py = gy0 + row;
+                if py < 0 || py >= h {
+                    continue;
                 }
-                let a = cov.clamp(0.0, 1.0) * color.a as f32 / 255.0;
-                let i = ((py * w + px) * 4) as usize;
-                // src-over, premultiplied, BGRA order.
-                for (k, ch) in [color.b, color.g, color.r].into_iter().enumerate() {
-                    data[i + k] = (ch as f32 * a + data[i + k] as f32 * (1.0 - a)).round() as u8;
+                for col in 0..g.w as i32 {
+                    let px = gx0 + col;
+                    if px < 0 || px >= w {
+                        continue;
+                    }
+                    let cov = g.coverage[row as usize * g.w + col as usize];
+                    if cov == 0 {
+                        continue;
+                    }
+                    let a = cov as f32 / 255.0 * alpha;
+                    let i = ((py * w + px) * 4) as usize;
+                    // src-over, premultiplied, BGRA order.
+                    for (k, ch) in [color.b, color.g, color.r].into_iter().enumerate() {
+                        data[i + k] = (ch as f32 * a + data[i + k] as f32 * (1.0 - a)).round() as u8;
+                    }
+                    data[i + 3] = (255.0 * a + data[i + 3] as f32 * (1.0 - a)).round() as u8;
                 }
-                data[i + 3] = (255.0 * a + data[i + 3] as f32 * (1.0 - a)).round() as u8;
-            });
+            }
         }
     }
 }
