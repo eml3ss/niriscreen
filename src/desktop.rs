@@ -4,6 +4,9 @@
 //! works whatever is in the launcher's PATH. Clicking it runs `niriscreen launch`
 //! (start the tray, or open the settings if the tray already runs); the desktop actions
 //! capture directly.
+//!
+//! The settings window's Wayland app_id is the file's name, so docks match that window
+//! to this entry (name and icon) instead of guessing from its title.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -11,6 +14,9 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 
 use crate::tray;
+
+/// Wayland app_id of the settings window = desktop entry name.
+pub const APP_ID: &str = "niriscreen";
 
 /// Quotes a path for an `Exec=` line when it needs it (Desktop Entry spec rules).
 fn quote(p: &Path) -> String {
@@ -37,6 +43,7 @@ Icon=niriscreen
 Exec={m} launch
 Terminal=false
 StartupNotify=false
+StartupWMClass={APP_ID}
 Categories=Graphics;
 Keywords=screenshot;screen;capture;screencap;
 Keywords[ru]=скриншот;снимок;экран;захват;
@@ -64,7 +71,7 @@ pub fn install() -> Result<PathBuf> {
         .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share"));
     let dir = base.join("applications");
     std::fs::create_dir_all(&dir)?;
-    let path = dir.join("niriscreen.desktop");
+    let path = dir.join(format!("{APP_ID}.desktop"));
     std::fs::write(&path, entry(&tray::main_exe(), &tray::settings_exe()))?;
     Ok(path)
 }

@@ -64,10 +64,10 @@ niriscreen history
 ## Tray and settings
 
 The tray icon is a white glyph (`icon::TRAY_SVG`) and doesn't follow the palette. Left click captures a region.
-The menu has every workflow, the screenshots folder, recent captures, settings and quit.
+The menu has every workflow, the screenshots folder, recent captures, settings and quit; quit also closes an open settings window.
 The tray watches `config.toml`, so labels and language update live.
 
-`niriscreen init` also writes `~/.local/share/applications/niriscreen.desktop` with absolute paths
+`niriscreen init` also writes `~/.local/share/applications/niriscreen.desktop` (the settings window's app_id is `niriscreen`, so docks show it as niriscreen) with absolute paths
 to the installed binaries. Opening it starts the tray, or opens the settings if the tray is already
 running; its actions take a region, screen or window screenshot, or open the settings.
 

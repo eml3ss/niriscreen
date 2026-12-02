@@ -234,13 +234,24 @@ impl ksni::Tray for NiriTray {
             StandardItem {
                 label: tr!("Выход", "Quit").into(),
                 icon_name: "application-exit-symbolic".into(),
-                activate: Box::new(|_| std::process::exit(0)),
+                activate: Box::new(|_| quit_all()),
                 ..Default::default()
             }
             .into(),
         );
         items
     }
+}
+
+/// "Quit" means the whole app: close an open settings window too, then exit.
+fn quit_all() -> ! {
+    let _ = Command::new(settings_exe())
+        .arg("--quit")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    std::process::exit(0)
 }
 
 /// Opens the settings window without waiting for it.

@@ -22,12 +22,25 @@ use niriscreen::niri::binds::{self, IncludeState, SyncNote};
 use niriscreen::theme::Theme;
 use niriscreen::{i18n, tr, trf};
 
-const APP_ID: &str = "io.github.niriscreen.Settings";
+/// D-Bus name for single-instance and `--quit`; GTK needs a dotted name here. What docks
+/// see is the window's Wayland app_id, set to plain `niriscreen` in `build_window`.
+const APP_ID: &str = "niriscreen.Settings";
 
 fn main() -> glib::ExitCode {
     let cfg = Config::load().unwrap_or_default();
     i18n::init(cfg.language);
     let app = adw::Application::builder().application_id(APP_ID).build();
+
+    let quit = gtk::gio::ActionEntry::builder("quit").activate(|app: &adw::Application, _, _| app.quit()).build();
+    app.add_action_entries([quit]);
+
+    // `--quit`: close a running settings window (the tray's "Quit" does this). A plain
+    // org.gtk.Actions call to the running instance; nothing to do if none is running.
+    if std::env::args().any(|a| a == "--quit") {
+        quit_running();
+        return glib::ExitCode::SUCCESS;
+    }
+
     app.connect_activate(|app| {
         if let Some(win) = app.active_window() {
             win.present();
@@ -36,6 +49,26 @@ fn main() -> glib::ExitCode {
         build_window(app);
     });
     app.run_with_args::<&str>(&[])
+}
+
+fn quit_running() {
+    use gtk::gio;
+    use gtk::glib::Variant;
+    use gtk::prelude::ToVariant;
+    let Ok(bus) = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE) else { return };
+    let path = format!("/{}", APP_ID.replace('.', "/"));
+    let args = ("quit", Vec::<Variant>::new(), std::collections::HashMap::<String, Variant>::new()).to_variant();
+    let _ = bus.call_sync(
+        Some(APP_ID),
+        &path,
+        "org.gtk.Actions",
+        "Activate",
+        Some(&args),
+        None,
+        gio::DBusCallFlags::NO_AUTO_START,
+        1000,
+        gio::Cancellable::NONE,
+    );
 }
 
 /// Shared state of the window.
@@ -143,6 +176,14 @@ fn build_window(app: &adw::Application) {
         toasts: RefCell::new(adw::ToastOverlay::new()),
     });
     ctx.rebuild();
+    // Wayland app_id = launcher entry name (niriscreen.desktop): docks then show this
+    // window as niriscreen with its icon instead of guessing from the title.
+    // GTK sets its own ID while mapping, so ours goes in right after.
+    window.connect_map(|w| {
+        if let Some(t) = w.surface().and_then(|s| s.downcast::<gdk_wayland::WaylandToplevel>().ok()) {
+            t.set_application_id(niriscreen::desktop::APP_ID);
+        }
+    });
     window.present();
 }
 
