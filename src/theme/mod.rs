@@ -5,8 +5,8 @@
 //! follow it automatically unless set explicitly.
 //!
 //! `"extends": "other.json"` layers a theme over another one (deep merge, this file wins).
-//! The intended split: a palette generator (noctalia) owns a colours-only base file and
-//! rewrites it freely, while `theme.json` extends it and keeps your sizes and overrides.
+//! This lets an external tool (any palette generator) own a colours-only base file and
+//! rewrite it freely, while `theme.json` extends it and keeps your sizes and overrides.
 //!
 //! Every file in the chain is watched while the overlay is open (see [`watch`]), so editing
 //! any of them — by hand, with `niriscreen theme …`, or by the generator — repaints at once.

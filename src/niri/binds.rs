@@ -391,7 +391,7 @@ mod tests {
         std::fs::write(dir.join("config.kdl"), "include \"./cfg/keys.kdl\"\nbinds { Mod+T { toggle-window-floating; } }\n").unwrap();
         std::fs::write(
             dir.join("cfg/keys.kdl"),
-            "binds {\n F8 repeat=false { spawn \"noctalia\" \"msg\" \"x\"; }\n Print { spawn \"/usr/bin/niriscreen\" \"run\" \"region\"; }\n}\n",
+            "binds {\n F8 repeat=false { spawn \"some-tool\" \"x\"; }\n Print { spawn \"/usr/bin/niriscreen\" \"run\" \"region\"; }\n}\n",
         )
         .unwrap();
         let n = NiriConfig::load(&dir.join("config.kdl")).unwrap();

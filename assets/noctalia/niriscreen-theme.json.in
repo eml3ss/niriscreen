@@ -1,7 +1,0 @@
-{
-  "accent": "{{ colors.primary.dark.hex }}",
-  "on_accent": "{{ colors.on_primary.dark.hex }}",
-  "dim": "{{ colors.surface_container_lowest.dark.hex }}99",
-  "surface": "{{ colors.surface_container.dark.hex }}eb",
-  "on_surface": "{{ colors.on_surface.dark.hex }}"
-}

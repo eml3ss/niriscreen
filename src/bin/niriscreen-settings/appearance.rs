@@ -1,6 +1,6 @@
 //! "Appearance" page: theme.json. Writes go straight to the file, so an open overlay
-//! repaints as you click. Colours set here override the base theme (noctalia.json);
-//! the reset button removes the override.
+//! repaints as you click. Colours set here are stored in theme.json and override whatever
+//! it inherits (defaults, or a base file via `extends`); the reset button removes them.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -12,8 +12,6 @@ use niriscreen::tr;
 use serde_json::Value;
 
 use crate::CtxRef;
-
-const BASE: &str = "noctalia.json";
 
 pub fn page(ctx: &CtxRef) -> adw::PreferencesPage {
     let page = adw::PreferencesPage::new();
@@ -58,16 +56,6 @@ fn palette(ctx: &CtxRef) -> adw::PreferencesGroup {
         ))
         .build();
 
-    let follow = adw::SwitchRow::builder()
-        .title(tr!("Цвета из noctalia", "Colours from noctalia"))
-        .subtitle(tr!(
-            "Палитра обоев через шаблон noctalia; цвета, заданные ниже, важнее неё",
-            "Wallpaper palette via the noctalia template; your colours below override it"
-        ))
-        .active(own_keys(ctx).get("extends").and_then(Value::as_str) == Some(BASE))
-        .build();
-    group.add(&follow);
-
     let specs: [(&'static str, &str); 7] = [
         ("accent", tr!("Акцент", "Accent")),
         ("on_accent", tr!("Текст на акценте", "Text on accent")),
@@ -84,7 +72,7 @@ fn palette(ctx: &CtxRef) -> adw::PreferencesGroup {
         let button = gtk::ColorDialogButton::builder().dialog(&dialog).valign(gtk::Align::Center).build();
         let reset = gtk::Button::builder()
             .icon_name("edit-undo-symbolic")
-            .tooltip_text(tr!("Вернуть цвет из палитры", "Back to the palette colour"))
+            .tooltip_text(tr!("Сбросить цвет", "Reset colour"))
             .valign(gtk::Align::Center)
             .css_classes(["flat"])
             .build();
@@ -134,16 +122,6 @@ fn palette(ctx: &CtxRef) -> adw::PreferencesGroup {
             refresh2();
         });
     }
-
-    let c = ctx.clone();
-    follow.connect_active_notify(move |sw| {
-        if sw.is_active() {
-            c.theme_set("extends", Some(BASE));
-        } else {
-            c.theme_set("extends", None);
-        }
-        refresh();
-    });
     group
 }
 
