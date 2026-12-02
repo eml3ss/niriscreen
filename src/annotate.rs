@@ -588,12 +588,23 @@ fn blurred(src: &Pixmap, k: FxKey) -> Patch {
     let mut a = crop_bytes(src, k);
     let mut b = vec![0u8; a.len()];
     let r = blur_radius(k.strength);
-    let inv = (1u32 << 16) / (2 * r as u32 + 1);
+    // Average = sum × 1/span in 16-bit fixed point, rounded to nearest. Truncating here
+    // made every pass a little darker and less opaque (white came out as 249 after six
+    // passes), so a blurred patch showed as a darker, see-through rectangle.
+    let span = 2 * r as u32 + 1;
+    let inv = ((1u32 << 16) + span / 2) / span;
     for _ in 0..3 {
         par_rows(&mut b, w * 4, h, |y0, band| box_rows(&a, band, y0, w, r, inv));
         par_rows(&mut a, w * 4, h, |y0, band| box_cols(&b, band, y0, w, h, r, inv));
     }
     Patch { data: a, block: 1 }
+}
+
+/// `sum / span` rounded, with `inv` the rounded 16-bit reciprocal of `span`. Exact enough
+/// that a flat colour stays the same through any number of passes.
+#[inline]
+fn average(sum: u32, inv: u32) -> u8 {
+    ((sum * inv + (1 << 15)) >> 16).min(255) as u8
 }
 
 /// Horizontal box pass over the rows of `band` (starting at row `y0`), edges clamped.
@@ -604,7 +615,7 @@ fn box_rows(src: &[u8], band: &mut [u8], y0: usize, w: usize, r: usize, inv: u32
     };
     let put = |out: &mut [u8], x: usize, sum: &[u32; 4]| {
         let p: &mut [u8; 4] = (&mut out[x * 4..x * 4 + 4]).try_into().unwrap();
-        *p = sum.map(|v| ((v * inv) >> 16) as u8);
+        *p = sum.map(|v| average(v, inv));
     };
     let step = |sum: &mut [u32; 4], inn: [u32; 4], gone: [u32; 4]| {
         for c in 0..4 {
@@ -651,7 +662,7 @@ fn box_cols(src: &[u8], band: &mut [u8], y0: usize, w: usize, h: usize, r: usize
     for (n, out) in band.chunks_exact_mut(stride).enumerate() {
         let y = y0 + n;
         for (o, &s) in out.iter_mut().zip(&sum) {
-            *o = ((s * inv) >> 16) as u8;
+            *o = average(s, inv);
         }
         let (inn, gone) = (row(y + r + 1), row(y.saturating_sub(r)));
         for ((s, &i), &g) in sum.iter_mut().zip(inn).zip(gone) {
@@ -838,5 +849,22 @@ mod tests {
             assert_eq!(img.pixel(x, y).unwrap(), [30, 200, 10, 255], "solid inside at ({x}, {y})");
         }
         assert_ne!(img.pixel(60, 40).unwrap(), [30, 200, 10, 255], "hard edge");
+    }
+
+    #[test]
+    fn blur_keeps_flat_colours() {
+        // A flat area must come out of the blur unchanged (no darkening, still opaque),
+        // or the blurred rectangle stands out from its surroundings.
+        for v in [0u8, 25, 128, 200, 255] {
+            for size in [2.0f32, 10.0, 37.0, 96.0] {
+                let mut src = Pixmap::new(300, 200).unwrap();
+                for px in src.data_mut().chunks_exact_mut(4) {
+                    px.copy_from_slice(&[v, v / 2, 255 - v, 255]);
+                }
+                let k = FxKey::new(&src, [0, 0, 300, 200], size as i32, false);
+                let out = blurred(&src, k);
+                assert!(out.data.chunks_exact(4).all(|p| p == [v, v / 2, 255 - v, 255]), "value {v}, size {size}");
+            }
+        }
     }
 }
