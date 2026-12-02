@@ -97,6 +97,31 @@ once), and the capture is stitched from every monitor it touches at full resolut
 different scales the largest one wins and the other pieces are resampled; areas no monitor
 covers (monitors of different heights) are transparent.
 
+## Editing toolbar
+
+After a region is chosen (drag, window click, or Enter / F for the whole monitor) the overlay
+switches to edit mode with a draggable, translucent, accent-tinted toolbar under the selection:
+
+| Tool | Key | Wheel changes |
+|---|---|---|
+| Rectangle, Ellipse, Arrow, Line | R, E, A, L | stroke width |
+| Pen, Highlighter | P, H | width |
+| Text (click, type, Enter) | T | font size |
+| Step numbers (1, 2, 3…) | N | circle size |
+| Blur, Pixelate | B, X | strength / block size |
+
+Then: seven colours (the first is the theme accent), undo / redo (Ctrl+Z, Ctrl+Y or
+Ctrl+Shift+Z), copy to clipboard (Ctrl+C), done (Enter: runs the workflow's tasks) and close
+(Esc). Drag the grip on the left to move the toolbar, the selection's corners or edges to
+resize it, and the selection itself (no tool active) to move it. Right click cancels the shape
+being drawn, or goes back to selecting. Tool keys match physical keys, so they work in any
+layout.
+
+Annotations are vector data in global coordinates: they work on a selection spanning
+monitors and are burnt into the capture at full resolution. Blur and pixelate read the original
+screenshot. `capture.editor = false` (or the switch in the settings) brings back the instant
+capture on release.
+
 ## Theme
 
 ```json
@@ -113,7 +138,8 @@ covers (monitors of different heights) are transparent.
   "corner_radius": 6.0,
   "font": { "family": "sans-serif", "size": 13.0 },
   "magnifier": { "enabled": true, "pixels": 15, "zoom": 8 },
-  "hints": true
+  "hints": true,
+  "handles": true
 }
 ```
 
@@ -122,7 +148,7 @@ the path is relative to the theme file). A missing base file counts as empty. Th
 generated palettes: let any theming tool write a colours-only file from its own template and keep
 your sizes and overrides in `theme.json`. Edits to either file apply to an open overlay at once.
 
-`window_highlight` and `crosshair` default to `accent` at 18% and 45% opacity.
+`window_highlight` and `crosshair` default to `accent` at 18% and 45% opacity. `handles: false` hides the squares on the selection frame (dragging the edges still resizes).
 Colours: `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`.
 
 ## Building

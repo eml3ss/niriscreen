@@ -51,6 +51,9 @@ pub struct Theme {
     pub magnifier: Magnifier,
     /// Show the key hint bar at the bottom of the screen.
     pub hints: bool,
+    /// Small squares on the selection's corners and sides. Resizing by dragging the edges
+    /// works either way.
+    pub handles: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -88,6 +91,7 @@ impl Default for Theme {
             font: FontSpec::default(),
             magnifier: Magnifier::default(),
             hints: true,
+            handles: true,
         }
     }
 }

@@ -155,6 +155,8 @@ fn capture_and_process(cfg: &Config, workflow: &str, kind: CaptureKind, tasks: &
         std::thread::sleep(Duration::from_secs_f64(delay));
     }
     let show_cursor = cfg.capture.show_cursor;
+    // The editing toolbar's copy button replaces the workflow's tasks with the clipboard.
+    let mut tasks: Vec<Task> = tasks.to_vec();
 
     let image = match kind {
         CaptureKind::Region => {
@@ -165,10 +167,18 @@ fn capture_and_process(cfg: &Config, workflow: &str, kind: CaptureKind, tasks: &
             });
             // The overlay draws its own cursor, so the frozen frame never includes one.
             let shot = Arc::new(Screenshot::capture(false)?);
-            match overlay::select(shot.clone(), windows, &cfg.theme_path())? {
-                Selection::Area(rect) => {
-                    let img = shot.crop_global(rect)?;
+            match overlay::select(shot.clone(), windows, &cfg.theme_path(), cfg.capture.editor)? {
+                Selection::Area { rect, annotations, copy_only } => {
+                    let mut img = shot.crop_global(rect)?;
+                    if !annotations.is_empty() {
+                        let theme = Theme::load(&cfg.theme_path()).unwrap_or_default();
+                        let text = niriscreen::text::Text::load(&theme.font.family)?;
+                        niriscreen::annotate::apply(&mut img, &annotations, rect, &text);
+                    }
                     pipeline::save_last_region(&pipeline::LastRegion { output: None, rect })?;
+                    if copy_only {
+                        tasks = vec![Task::Builtin(config::BuiltinTask::Clipboard)];
+                    }
                     img
                 }
                 Selection::Color(hex) => {
@@ -209,7 +219,7 @@ fn capture_and_process(cfg: &Config, workflow: &str, kind: CaptureKind, tasks: &
         }
     };
 
-    let outcome = pipeline::run(cfg, workflow, &image, tasks)?;
+    let outcome = pipeline::run(cfg, workflow, &image, &tasks)?;
     if let Some(p) = outcome.path {
         println!("{}", p.display());
     }

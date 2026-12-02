@@ -20,7 +20,9 @@ use wayland_client::{
     protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface},
 };
 
+use super::editor::{Drag, Hit};
 use super::{App, BTN_LEFT, BTN_RIGHT, CLICK_SLOP, Selection};
+use crate::annotate::Tool;
 
 impl PointerHandler for App {
     fn pointer_frame(&mut self, conn: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
@@ -30,13 +32,15 @@ impl PointerHandler for App {
             // During a drag the compositor keeps sending events to the surface where it
             // started, with coordinates beyond its edges: global coordinates handle that.
             let g = self.to_global(idx, x, y);
+            if let PointerEventKind::Enter { .. } = ev.kind {
+                self.cursor_icon = None; // the cursor image is per surface: set it again
+            }
+            if self.editor.is_some() {
+                self.edit_pointer(&ev.kind, g);
+                continue;
+            }
             match ev.kind {
-                PointerEventKind::Enter { .. } => {
-                    if let Some(p) = &self.pointer {
-                        let _ = p.set_cursor(conn, CursorIcon::Crosshair);
-                    }
-                    self.cursor = Some(g);
-                }
+                PointerEventKind::Enter { .. } => self.cursor = Some(g),
                 PointerEventKind::Leave { .. } => {
                     if self.drag.is_none() && self.cursor.and_then(|c| self.surface_at(c)) == Some(idx) {
                         self.cursor = None;
@@ -57,7 +61,7 @@ impl PointerHandler for App {
                         let rect = self.selection_global();
                         self.drag = None;
                         if let Some(rect) = rect.filter(|r| r.w >= 1.0 && r.h >= 1.0) {
-                            self.result = Some(Selection::Area(rect));
+                            self.choose(rect);
                         }
                     }
                 }
@@ -70,23 +74,190 @@ impl PointerHandler for App {
                 _ => {}
             }
         }
+        self.update_cursor_icon(conn);
         self.redraw_all();
     }
 }
 
+impl App {
+    /// Pointer input in edit mode (global coordinates).
+    fn edit_pointer(&mut self, kind: &PointerEventKind, g: (f64, f64)) {
+        let outputs = self.output_rects();
+        let accent = self.theme.accent;
+        let radius = (self.theme.handle_size as f64).max(6.0) + 3.0;
+        let Some(e) = self.editor.as_mut() else { return };
+        let tb = e.toolbar(&outputs);
+        match kind {
+            PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                self.cursor = Some(g);
+                match e.drag {
+                    Some(Drag::Toolbar { grab }) => e.move_toolbar(grab, g),
+                    Some(Drag::Resize { handle, orig }) => e.resize(handle, orig, g),
+                    Some(Drag::Move { grab, orig }) => e.move_sel(grab, orig, g),
+                    Some(Drag::Draw) => e.draw_to(g),
+                    None => e.hover = e.hit(&tb, g),
+                }
+            }
+            PointerEventKind::Leave { .. } => e.hover = None,
+            PointerEventKind::Press { button: BTN_LEFT, .. } => {
+                if let Some(hit) = e.hit(&tb, g) {
+                    match hit {
+                        Hit::Grip => e.start_toolbar_drag(&tb, g),
+                        Hit::Tool(t) => {
+                            e.commit_text();
+                            e.tool = if e.tool == Some(t) { None } else { Some(t) };
+                        }
+                        Hit::Swatch(i) => {
+                            e.swatch = i;
+                            let c = e.color(accent);
+                            if let Some(t) = &mut e.typing {
+                                t.color = c;
+                            }
+                        }
+                        Hit::Undo => e.undo(),
+                        Hit::Redo => e.redo(),
+                        Hit::Copy => self.finish_edit(true),
+                        Hit::Done => self.finish_edit(false),
+                        Hit::Close => self.result = Some(Selection::Cancelled),
+                    }
+                } else if let Some(handle) = e.handle_at(g, radius) {
+                    e.commit_text();
+                    e.drag = Some(Drag::Resize { handle, orig: e.sel });
+                } else if e.tool.is_some() {
+                    e.begin(g, accent);
+                } else if e.sel.contains(g) {
+                    e.drag = Some(Drag::Move { grab: g, orig: e.sel });
+                }
+            }
+            PointerEventKind::Release { button: BTN_LEFT, .. } => {
+                if let Some(Drag::Draw) = e.drag {
+                    e.end_draw();
+                }
+                e.drag = None;
+            }
+            // Right click: cancel the shape being drawn, otherwise select again.
+            PointerEventKind::Press { button: BTN_RIGHT, .. } => {
+                if e.drawing.take().is_some() {
+                    e.drag = None;
+                } else {
+                    self.editor = None;
+                    self.drag = None;
+                }
+            }
+            PointerEventKind::Axis { vertical, .. } => {
+                let steps = if vertical.discrete != 0 { vertical.discrete as f64 } else { vertical.absolute.signum() };
+                if steps != 0.0 {
+                    e.adjust_size(-steps); // wheel up: bigger
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Cursor image for what a click would do.
+    fn update_cursor_icon(&mut self, conn: &Connection) {
+        let icon = match (&self.editor, self.cursor) {
+            (Some(e), Some(g)) => {
+                let radius = (self.theme.handle_size as f64).max(6.0) + 3.0;
+                let handle_icon = |h: usize| {
+                    [
+                        CursorIcon::NwResize,
+                        CursorIcon::NResize,
+                        CursorIcon::NeResize,
+                        CursorIcon::EResize,
+                        CursorIcon::SeResize,
+                        CursorIcon::SResize,
+                        CursorIcon::SwResize,
+                        CursorIcon::WResize,
+                    ][h]
+                };
+                match e.drag {
+                    Some(Drag::Toolbar { .. }) => CursorIcon::Grabbing,
+                    Some(Drag::Resize { handle, .. }) => handle_icon(handle),
+                    Some(Drag::Move { .. }) => CursorIcon::Move,
+                    Some(Drag::Draw) => CursorIcon::Crosshair,
+                    None => match e.hover {
+                        Some(Hit::Grip) => CursorIcon::Grab,
+                        Some(_) => CursorIcon::Pointer,
+                        None => match e.handle_at(g, radius) {
+                            Some(h) => handle_icon(h),
+                            None => match e.tool {
+                                Some(Tool::Text) => CursorIcon::Text,
+                                Some(_) => CursorIcon::Crosshair,
+                                None if e.sel.contains(g) => CursorIcon::Move,
+                                None => CursorIcon::Default,
+                            },
+                        },
+                    },
+                }
+            }
+            _ => CursorIcon::Crosshair,
+        };
+        if self.cursor_icon != Some(icon) {
+            if let Some(p) = &self.pointer {
+                if p.set_cursor(conn, icon).is_ok() {
+                    self.cursor_icon = Some(icon);
+                }
+            }
+        }
+    }
+
+    /// Keyboard input in edit mode.
+    fn edit_key(&mut self, ev: &KeyEvent, letter: Option<char>) {
+        let ctrl = self.mods.ctrl;
+        let shift = self.mods.shift;
+        let Some(e) = self.editor.as_mut() else { return };
+        if e.typing.is_some() {
+            match ev.keysym {
+                Keysym::Escape => e.typing = None,
+                Keysym::Return | Keysym::KP_Enter => e.commit_text(),
+                Keysym::BackSpace => e.backspace(),
+                _ => {
+                    if let Some(t) = ev.utf8.as_deref().filter(|t| !ctrl && !t.chars().any(char::is_control)) {
+                        e.type_char(t);
+                    }
+                }
+            }
+            return;
+        }
+        match (ev.keysym, letter) {
+            (Keysym::Escape, _) => self.result = Some(Selection::Cancelled),
+            (Keysym::Return | Keysym::KP_Enter, _) => self.finish_edit(false),
+            (_, Some('z')) if ctrl && shift => e.redo(),
+            (_, Some('z')) if ctrl => e.undo(),
+            (_, Some('y')) if ctrl => e.redo(),
+            (_, Some('c')) if ctrl => self.finish_edit(true),
+            (_, Some(l)) if !ctrl => {
+                if let Some(t) = Tool::ALL.iter().copied().find(|t| t.key() == l) {
+                    e.tool = if e.tool == Some(t) { None } else { Some(t) };
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 impl KeyboardHandler for App {
-    fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, ev: KeyEvent) {
-        let cursor_out = self.cursor.and_then(|c| self.surface_at(c)).unwrap_or(0);
+    fn press_key(&mut self, conn: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, ev: KeyEvent) {
         let letter = latin_letter(&ev);
+        if self.editor.is_some() {
+            self.edit_key(&ev, letter);
+            self.update_cursor_icon(conn);
+            self.redraw_all();
+            return;
+        }
+        let cursor_out = self.cursor.and_then(|c| self.surface_at(c)).unwrap_or(0);
         match (ev.keysym, letter) {
             (Keysym::Escape, _) => self.result = Some(Selection::Cancelled),
             (Keysym::Return | Keysym::KP_Enter, _) | (_, Some('f')) => {
-                self.result = Some(Selection::Area(self.output_rect(cursor_out)));
+                let rect = self.output_rect(cursor_out);
+                self.choose(rect);
+                self.update_cursor_icon(conn);
+                self.redraw_all();
             }
             (_, Some('c')) => {
                 if let Some((x, y)) = self.local_cursor(cursor_out) {
-                    let idx = cursor_out;
-                    let shot = &self.shot.outputs[self.surfaces[idx].shot];
+                    let shot = &self.shot.outputs[self.surfaces[cursor_out].shot];
                     let s = shot.scale();
                     if let Some(p) = shot.image.pixel((x * s).floor() as i64, (y * s).floor() as i64) {
                         let hex = crate::theme::Color::rgb(p[2], p[1], p[0]).hex();
@@ -102,11 +273,20 @@ impl KeyboardHandler for App {
         }
     }
 
+    fn repeat_key(&mut self, conn: &Connection, qh: &QueueHandle<Self>, kb: &wl_keyboard::WlKeyboard, serial: u32, ev: KeyEvent) {
+        // Held keys repeat only while typing text (Backspace, letters).
+        if self.editor.as_ref().is_some_and(|e| e.typing.is_some()) {
+            self.press_key(conn, qh, kb, serial, ev);
+        }
+    }
+
+    fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, m: Modifiers, _: RawModifiers, _: u32) {
+        self.mods = m;
+    }
+
     fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32, _: &[u32], _: &[Keysym]) {}
     fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {}
-    fn repeat_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
     fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
-    fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: Modifiers, _: RawModifiers, _: u32) {}
 }
 
 /// The letter an overlay shortcut means, whatever the active layout. A Latin keysym is

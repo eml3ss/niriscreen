@@ -13,8 +13,10 @@ use tiny_skia::{
     FillRule, FilterQuality, IntSize, Paint, PathBuilder, Pixmap, PixmapMut, PixmapPaint, Rect as SkRect, Stroke, Transform,
 };
 
-use super::text::Text;
+use super::editor::{BTN, Hit, Toolbar};
+use crate::annotate::{self, Annotation, FxCache, Tool};
 use crate::capture::OutputShot;
+use crate::text::Text;
 use crate::geometry::Rect;
 use crate::niri::ipc::Window;
 use crate::theme::{Color, Theme};
@@ -154,6 +156,30 @@ pub struct Scene<'a> {
     /// this surface when the selection starts on another output).
     pub label_area: Rect,
     pub magnifier: bool,
+    /// Edit mode (toolbar and annotations), in this surface's coordinates.
+    pub edit: Option<EditView>,
+    pub fx: &'a FxCache,
+}
+
+/// What edit mode shows on one surface.
+pub struct EditView {
+    pub annotations: Vec<Annotation>,
+    /// The text annotation being typed, for the caret.
+    pub typing: Option<Annotation>,
+    pub toolbar: ToolbarView,
+    pub hint: String,
+}
+
+/// Everything the toolbar's pixels depend on.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolbarView {
+    pub tb: Toolbar,
+    pub hover: Option<Hit>,
+    pub tool: Option<Tool>,
+    pub swatch: usize,
+    pub swatches: Vec<Color>,
+    pub can_undo: bool,
+    pub can_redo: bool,
 }
 
 impl Scene<'_> {
@@ -175,6 +201,9 @@ pub enum Item {
     HLine(f32),
     VLine(f32),
     Magnifier { cx: f64, cy: f64 },
+    Annot(Annotation),
+    Caret { x: f32, y: f32, h: f32, color: Color },
+    Toolbar(ToolbarView),
 }
 
 /// The frame as items.
@@ -195,7 +224,29 @@ pub fn items(s: &Scene) -> Vec<Item> {
         out.push(tag(s, label, win.rect, Rect::new(0.0, 0.0, w as f64, h as f64)));
     }
 
-    if let Some((cx, cy)) = s.cursor {
+    if let Some(edit) = &s.edit {
+        for a in &edit.annotations {
+            out.push(Item::Annot(a.clone()));
+        }
+        if let Some(a @ Annotation { shape: annotate::Shape::Text { at, text }, .. }) = &edit.typing {
+            let (w, asc, desc) = s.text.measure(text, a.size);
+            out.push(Item::Caret { x: (at.0 as f32 + w + 1.0).round(), y: at.1 as f32, h: asc + desc, color: a.color });
+        }
+        out.push(Item::Toolbar(edit.toolbar.clone()));
+        if let Some(hit) = edit.toolbar.hover {
+            if let Some((_, r)) = edit.toolbar.tb.buttons.iter().find(|(h, _)| *h == hit) {
+                let text = hit.tooltip();
+                let (_, ph) = pill_size(s, &text);
+                let tb = edit.toolbar.tb.rect;
+                let mut y = tb.y as f32 - ph - 6.0;
+                if y < 0.0 {
+                    y = (tb.y + tb.h) as f32 + 6.0;
+                }
+                let t = s.theme;
+                out.push(Item::Label { text, x: r.x as f32, y, bg: t.surface, fg: t.on_surface });
+            }
+        }
+    } else if let Some((cx, cy)) = s.cursor {
         if s.selection.is_none() {
             out.push(Item::HLine(cy.floor() as f32));
             out.push(Item::VLine(cx.floor() as f32));
@@ -206,7 +257,14 @@ pub fn items(s: &Scene) -> Vec<Item> {
     }
 
     if t.hints {
-        let text = hints();
+        let owned;
+        let text = match &s.edit {
+            Some(e) => {
+                owned = e.hint.clone();
+                owned.as_str()
+            }
+            None => hints(),
+        };
         let (pw, ph) = pill_size(s, text);
         let x = (w as f32 - pw) / 2.0;
         let y = h as f32 - ph - 24.0;
@@ -235,6 +293,9 @@ pub fn bounds(s: &Scene, item: &Item) -> IRect {
             let m = magnifier_layout(s, *cx, *cy);
             IRect::around(m.bounds, t.border_width.max(1.0) as f64 + 2.0)
         }
+        Item::Annot(a) => IRect::around(a.bounds(s.text), 1.0),
+        Item::Caret { x, y, h, .. } => IRect::around(Rect::new(*x as f64, *y as f64, 2.0, *h as f64), 1.0),
+        Item::Toolbar(v) => IRect::around(v.tb.rect, 3.0),
     }
 }
 
@@ -293,8 +354,8 @@ impl Target<'_> {
     }
 
     fn stroke_path(&mut self, p: Option<tiny_skia::Path>, paint: &Paint, stroke: &Stroke) {
-        if let Some(p) = p.and_then(|p| self.path(p)) {
-            self.pm.stroke_path(&p, paint, stroke, Transform::identity(), None);
+        if let Some(f) = p.and_then(|p| annotate::stroke_at(p, stroke, self.ox, self.oy)) {
+            self.pm.fill_path(&f, paint, FillRule::Winding, Transform::identity(), None);
         }
     }
 }
@@ -362,6 +423,160 @@ fn paint_item(s: &Scene, item: &Item, tg: &mut Target, region: IRect) {
             tg.fill_rect(tg.rect(*x, 0.0, 1.0, h), &paint(t.crosshair()));
         }
         Item::Magnifier { cx, cy } => magnifier(s, tg, *cx, *cy),
+        Item::Annot(a) => {
+            let (ox, oy) = (tg.ox, tg.oy);
+            let mut cv = annotate::Canvas { pm: &mut tg.pm, scale: 1.0, ox, oy };
+            annotate::paint(a, &mut cv, s.text, &s.backdrop.bright, s.fx);
+        }
+        Item::Caret { x, y, h, color } => tg.fill_rect(tg.rect(*x, *y, 1.5, *h), &paint(*color)),
+        Item::Toolbar(v) => toolbar(s, tg, v),
+    }
+}
+
+/// The editing toolbar: translucent, accent-tinted panel with icon buttons.
+fn toolbar(s: &Scene, tg: &mut Target, v: &ToolbarView) {
+    let t = s.theme;
+    let r = v.tb.rect;
+    let (x, y, w, h) = (r.x as f32, r.y as f32, r.w as f32, r.h as f32);
+    let panel = rounded(x, y, w, h, 12.0);
+    tg.fill_path(panel.clone(), &paint(t.surface.opaque().with_alpha(0.78)));
+    tg.fill_path(panel.clone(), &paint(t.accent.with_alpha(0.14)));
+    tg.stroke_path(panel, &paint(t.accent.with_alpha(0.85)), &Stroke { width: 1.5, ..Default::default() });
+
+    for sx in &v.tb.seps {
+        tg.fill_rect(tg.rect(*sx as f32, y + 12.0, 1.0, h - 24.0), &paint(t.on_surface.with_alpha(0.18)));
+    }
+    let ink = t.on_surface;
+    for (hit, b) in &v.tb.buttons {
+        let (bx, by, bw, bh) = (b.x as f32, b.y as f32, b.w as f32, b.h as f32);
+        let hovered = v.hover == Some(*hit);
+        match hit {
+            Hit::Grip => {
+                let dot = paint(ink.with_alpha(if hovered { 0.85 } else { 0.5 }));
+                for (dx, dy) in [(5.0, 9.0), (11.0, 9.0), (5.0, 16.0), (11.0, 16.0), (5.0, 23.0), (11.0, 23.0)] {
+                    let mut pb = PathBuilder::new();
+                    pb.push_circle(bx + dx, by + dy, 1.6);
+                    tg.fill_path(pb.finish(), &dot);
+                }
+            }
+            Hit::Swatch(i) => {
+                let c = v.swatches[*i];
+                let (cx, cy) = (bx + bw / 2.0, by + bh / 2.0);
+                if v.swatch == *i {
+                    let mut ring = PathBuilder::new();
+                    ring.push_circle(cx, cy, 11.0);
+                    tg.stroke_path(ring.finish(), &paint(t.accent), &Stroke { width: 2.0, ..Default::default() });
+                }
+                let mut pb = PathBuilder::new();
+                pb.push_circle(cx, cy, if hovered { 8.5 } else { 7.5 });
+                let dot = pb.finish();
+                tg.fill_path(dot.clone(), &paint(c));
+                tg.stroke_path(dot, &paint(ink.with_alpha(0.45)), &Stroke { width: 1.0, ..Default::default() });
+            }
+            _ => {
+                let active = matches!(hit, Hit::Tool(tool) if v.tool == Some(*tool));
+                let disabled = (*hit == Hit::Undo && !v.can_undo) || (*hit == Hit::Redo && !v.can_redo);
+                let bg = rounded(bx, by, bw, bh, 8.0);
+                if active {
+                    tg.fill_path(bg, &paint(t.accent));
+                } else if hovered && !disabled {
+                    tg.fill_path(bg, &paint(t.accent.with_alpha(0.28)));
+                }
+                let color = if active {
+                    t.on_accent
+                } else if disabled {
+                    ink.with_alpha(0.3)
+                } else if *hit == Hit::Done {
+                    t.accent
+                } else {
+                    ink
+                };
+                icon(tg, *hit, bx + BTN as f32 / 2.0, by + BTN as f32 / 2.0, color);
+            }
+        }
+    }
+}
+
+/// Toolbar icon centred at (cx, cy), drawn with simple vector strokes.
+fn icon(tg: &mut Target, hit: Hit, cx: f32, cy: f32, c: Color) {
+    let line = Stroke { width: 1.8, line_cap: tiny_skia::LineCap::Round, line_join: tiny_skia::LineJoin::Round, ..Default::default() };
+    let p = paint(c);
+    let seg = |pts: &[(f32, f32)]| {
+        let mut pb = PathBuilder::new();
+        pb.move_to(cx + pts[0].0, cy + pts[0].1);
+        for q in &pts[1..] {
+            pb.line_to(cx + q.0, cy + q.1);
+        }
+        pb.finish()
+    };
+    match hit {
+        Hit::Tool(Tool::Rect) => tg.stroke_path(rounded(cx - 8.0, cy - 6.0, 16.0, 12.0, 2.0), &p, &line),
+        Hit::Tool(Tool::Ellipse) => tg.stroke_path(SkRect::from_xywh(cx - 8.0, cy - 6.0, 16.0, 12.0).and_then(PathBuilder::from_oval), &p, &line),
+        Hit::Tool(Tool::Arrow) => {
+            tg.stroke_path(seg(&[(-7.0, 7.0), (5.0, -5.0)]), &p, &line);
+            let mut head = PathBuilder::new();
+            head.move_to(cx + 8.0, cy - 8.0);
+            head.line_to(cx + 6.5, cy + 0.5);
+            head.line_to(cx - 0.5, cy - 6.5);
+            head.close();
+            tg.fill_path(head.finish(), &p);
+        }
+        Hit::Tool(Tool::Line) => tg.stroke_path(seg(&[(-7.0, 7.0), (7.0, -7.0)]), &p, &line),
+        Hit::Tool(Tool::Pen) => {
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx - 8.0, cy + 4.0);
+            pb.cubic_to(cx - 4.0, cy - 8.0, cx + 1.0, cy + 9.0, cx + 8.0, cy - 5.0);
+            tg.stroke_path(pb.finish(), &p, &line);
+        }
+        Hit::Tool(Tool::Marker) => {
+            let thick = Stroke { width: 6.0, line_cap: tiny_skia::LineCap::Square, ..Default::default() };
+            tg.stroke_path(seg(&[(-6.0, 3.0), (6.0, 3.0)]), &paint(c.with_alpha(0.45)), &thick);
+            tg.stroke_path(seg(&[(-2.0, 0.0), (4.0, -7.0), (7.0, -4.0), (1.0, 3.0)]), &p, &line);
+        }
+        Hit::Tool(Tool::Text) => {
+            tg.stroke_path(seg(&[(-6.0, -7.0), (6.0, -7.0)]), &p, &line);
+            tg.stroke_path(seg(&[(0.0, -7.0), (0.0, 7.0)]), &p, &line);
+        }
+        Hit::Tool(Tool::Step) => {
+            let mut pb = PathBuilder::new();
+            pb.push_circle(cx, cy, 7.5);
+            tg.stroke_path(pb.finish(), &p, &line);
+            tg.stroke_path(seg(&[(-2.0, -2.5), (0.5, -4.5), (0.5, 4.5)]), &p, &line);
+        }
+        Hit::Tool(Tool::Blur) => {
+            for (r, a) in [(7.5, 0.22), (5.0, 0.45), (2.5, 1.0)] {
+                let mut pb = PathBuilder::new();
+                pb.push_circle(cx, cy, r);
+                tg.fill_path(pb.finish(), &paint(c.with_alpha(a)));
+            }
+        }
+        Hit::Tool(Tool::Pixelate) => {
+            for j in 0..3 {
+                for i in 0..3 {
+                    let a = if (i + j) % 2 == 0 { 1.0 } else { 0.35 };
+                    tg.fill_rect(tg.rect(cx - 7.5 + i as f32 * 5.0, cy - 7.5 + j as f32 * 5.0, 5.0, 5.0), &paint(c.with_alpha(a)));
+                }
+            }
+        }
+        Hit::Undo | Hit::Redo => {
+            let m = if hit == Hit::Undo { 1.0 } else { -1.0 };
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx + 6.0 * m, cy + 6.0);
+            pb.quad_to(cx + 7.0 * m, cy - 4.0, cx - 1.0 * m, cy - 4.0);
+            pb.line_to(cx - 6.0 * m, cy - 4.0);
+            tg.stroke_path(pb.finish(), &p, &line);
+            tg.stroke_path(seg(&[(-2.5 * m, -8.0), (-6.5 * m, -4.0), (-2.5 * m, 0.0)]), &p, &line);
+        }
+        Hit::Copy => {
+            tg.stroke_path(rounded(cx - 7.0, cy - 7.0, 10.0, 11.0, 2.0), &p, &line);
+            tg.stroke_path(rounded(cx - 3.0, cy - 3.0, 10.0, 11.0, 2.0), &p, &line);
+        }
+        Hit::Done => tg.stroke_path(seg(&[(-7.0, 0.0), (-2.0, 5.0), (7.0, -6.0)]), &p, &Stroke { width: 2.4, ..line }),
+        Hit::Close => {
+            tg.stroke_path(seg(&[(-6.0, -6.0), (6.0, 6.0)]), &p, &line);
+            tg.stroke_path(seg(&[(6.0, -6.0), (-6.0, 6.0)]), &p, &line);
+        }
+        Hit::Grip | Hit::Swatch(_) => {}
     }
 }
 
@@ -398,7 +613,7 @@ fn outline(tg: &mut Target, r: Rect, t: &Theme) {
 
 fn handles(tg: &mut Target, r: Rect, t: &Theme) {
     let s = t.handle_size as f64;
-    if s <= 0.0 {
+    if !t.handles || s <= 0.0 {
         return;
     }
     let xs = [r.x, r.x + r.w / 2.0, r.x + r.w];
@@ -590,6 +805,7 @@ mod tests {
         let theme = Theme::default();
         let text = Text::load("sans-serif").unwrap();
         let backdrop = Backdrop::new(&shot, 1920, 1080, &theme);
+        let fx = FxCache::default();
         let scene = |c: (f64, f64), sel: Option<Rect>| Scene {
             theme: &theme,
             text: &text,
@@ -600,6 +816,8 @@ mod tests {
             hover: None,
             label_area: Rect::new(0.0, 0.0, 1920.0, 1080.0),
             magnifier: true,
+            edit: None,
+            fx: &fx,
         };
         let frames = [
             scene((400.0, 300.0), None),
@@ -655,6 +873,7 @@ mod tests {
         let theme = Theme::default();
         let text = Text::load("sans-serif").unwrap();
         let backdrop = Backdrop::new(&shot, 1920, 1080, &theme);
+        let fx = FxCache::default();
         let s = Scene {
             theme: &theme,
             text: &text,
@@ -665,6 +884,8 @@ mod tests {
             hover: None,
             label_area: Rect::new(-1920.0, 0.0, 1920.0, 1080.0),
             magnifier: false,
+            edit: None,
+            fx: &fx,
         };
         let its = items(&s);
         let label = its.iter().find(|i| matches!(i, Item::Label { text, .. } if text.contains('×'))).unwrap();
@@ -677,6 +898,111 @@ mod tests {
         assert_ne!(px(100, 300), bright(100, 300), "outside the selection stays dimmed");
     }
 
+    /// Edit mode: toolbar hover, shapes being drawn, blur growing, text being typed. Every
+    /// partial repaint must equal a full one.
+    #[test]
+    fn edit_mode_partial_repaint_matches_full() {
+        use crate::overlay::editor::{Editor, Hit};
+        let shot = shot();
+        let theme = Theme::default();
+        let text = Text::load("sans-serif").unwrap();
+        let backdrop = Backdrop::new(&shot, 1920, 1080, &theme);
+        let fx = FxCache::default();
+        let outputs = [Rect::new(0.0, 0.0, 1920.0, 1080.0)];
+        let mut ed = Editor::new(Rect::new(300.0, 200.0, 800.0, 500.0));
+        let view = |ed: &Editor| {
+            let mut annotations = ed.annotations.clone();
+            annotations.extend(ed.drawing.clone());
+            annotations.extend(ed.typing.clone());
+            EditView {
+                annotations,
+                typing: ed.typing.clone(),
+                toolbar: ToolbarView {
+                    tb: ed.toolbar(&outputs),
+                    hover: ed.hover,
+                    tool: ed.tool,
+                    swatch: ed.swatch,
+                    swatches: std::iter::once(theme.accent).chain(crate::overlay::editor::PALETTE).collect(),
+                    can_undo: ed.can_undo(),
+                    can_redo: ed.can_redo(),
+                },
+                hint: ed.size_label().unwrap_or_default(),
+            }
+        };
+        let scene = |ed: &Editor| Scene {
+            theme: &theme,
+            text: &text,
+            backdrop: &backdrop,
+            shot: &shot,
+            cursor: None,
+            selection: Some(ed.sel),
+            hover: None,
+            label_area: Rect::new(0.0, 0.0, 1920.0, 1080.0),
+            magnifier: false,
+            edit: Some(view(ed)),
+            fx: &fx,
+        };
+        let accent = theme.accent;
+        let mut steps: Vec<Box<dyn Fn(&mut Editor)>> = vec![
+            Box::new(|e| e.hover = Some(Hit::Tool(Tool::Arrow))),
+            Box::new(|e| e.hover = Some(Hit::Done)),
+            Box::new(move |e| e.begin((400.0, 300.0), accent)),
+            Box::new(|e| e.draw_to((520.5, 377.25))),
+            Box::new(|e| e.draw_to((610.0, 420.0))),
+            Box::new(|e| e.end_draw()),
+            Box::new(|e| e.tool = Some(Tool::Blur)),
+            Box::new(move |e| e.begin((700.0, 250.0), accent)),
+            Box::new(|e| e.draw_to((820.0, 330.0))),
+            Box::new(|e| e.draw_to((760.0, 300.0))),
+            Box::new(|e| e.end_draw()),
+            Box::new(|e| e.tool = Some(Tool::Text)),
+            Box::new(move |e| e.begin((450.0, 500.0), accent)),
+            Box::new(|e| e.type_char("Привет")),
+            Box::new(|e| e.type_char(", мир")),
+            Box::new(|e| e.backspace()),
+            Box::new(|e| e.commit_text()),
+            Box::new(|e| e.tool = Some(Tool::Step)),
+            Box::new(move |e| e.begin((1000.0, 600.0), accent)),
+            Box::new(|e| e.undo()),
+            Box::new(|e| e.resize(4, e.sel, (1150.0, 760.0))),
+        ];
+        let first = items(&scene(&ed));
+        let mut pm = full(&scene(&ed), &first);
+        let mut prev = first;
+        for (i, step) in steps.iter_mut().enumerate() {
+            step(&mut ed);
+            let s = scene(&ed);
+            let cur = items(&s);
+            let prev_b: Vec<IRect> = prev.iter().map(|it| bounds(&s, it)).collect();
+            for r in normalize(&damage(&s, &prev, &prev_b, &cur), 1920, 1080) {
+                let mut part = Pixmap::new(r.w as u32, r.h as u32).unwrap();
+                paint_region(&s, &cur, &mut Target { pm: part.as_mut(), ox: r.x, oy: r.y });
+                blit(&part, pm.data_mut(), 1920, r);
+            }
+            let reference = full(&s, &cur);
+            let diffs: Vec<(usize, usize)> = pm
+                .data()
+                .chunks(4)
+                .zip(reference.data().chunks(4))
+                .enumerate()
+                .filter(|(_, (a, b))| a != b)
+                .map(|(k, _)| (k % 1920, k / 1920))
+                .collect();
+            if !diffs.is_empty() {
+                let (x0, y0) = diffs.iter().fold((usize::MAX, usize::MAX), |a, d| (a.0.min(d.0), a.1.min(d.1)));
+                let (x1, y1) = diffs.iter().fold((0, 0), |a, d| (a.0.max(d.0), a.1.max(d.1)));
+                let tb = &view(&ed).toolbar.tb;
+                panic!(
+                    "step {i}: {} px differ in x {x0}..={x1}, y {y0}..={y1}; toolbar {:?}; damage {:?}",
+                    diffs.len(),
+                    tb.rect,
+                    normalize(&damage(&s, &prev, &prev_b, &cur), 1920, 1080)
+                );
+            }
+            prev = cur;
+        }
+    }
+
     /// `cargo test --release overlay_frame_time -- --ignored --nocapture`
     #[test]
     #[ignore]
@@ -685,6 +1011,7 @@ mod tests {
         let theme = Theme::default();
         let text = Text::load("sans-serif").unwrap();
         let backdrop = Backdrop::new(&shot, 1920, 1080, &theme);
+        let fx = FxCache::default();
         let mut canvas = vec![0u8; 1920 * 1080 * 4];
         for (name, dragging) in [("crosshair+magnifier", false), ("dragging", true)] {
             let n = 300;
@@ -702,6 +1029,8 @@ mod tests {
                     hover: None,
                     label_area: Rect::new(0.0, 0.0, 1920.0, 1080.0),
                     magnifier: true,
+                    edit: None,
+                    fx: &fx,
                 };
                 let cur = items(&s);
                 let t0 = Instant::now();

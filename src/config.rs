@@ -39,6 +39,9 @@ pub struct CaptureConfig {
     /// 1–100 for lossy formats; 100 means lossless where the format has it (JXL, WebP, AVIF).
     pub quality: u8,
     pub show_cursor: bool,
+    /// After a region is selected, open the editing toolbar (blur, pixelate, text,
+    /// arrows…) instead of capturing at once.
+    pub editor: bool,
     /// Tasks for `niriscreen capture <kind>` (workflows set their own).
     pub default_tasks: Vec<Task>,
 }
@@ -187,6 +190,7 @@ impl Default for CaptureConfig {
             format: Format::Png,
             quality: 90,
             show_cursor: false,
+            editor: true,
             default_tasks: default_tasks(),
         }
     }
@@ -285,6 +289,7 @@ filename = "%Y-%m-%d_%H-%M-%S_{workflow}"   # strftime + {workflow}; extension f
 format = "png"           # png | jxl | avif | webp
 quality = 90             # 1-100 for jxl/avif/webp; 100 = lossless
 show_cursor = false
+editor = true            # region capture opens the editing toolbar (blur, text, arrows…)
 default_tasks = ["save", "clipboard", "notify"]
 
 [niri]

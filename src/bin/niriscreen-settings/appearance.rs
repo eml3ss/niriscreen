@@ -161,6 +161,7 @@ fn toggle(ctx: &CtxRef, key: &'static str, title: &str, active: bool) -> adw::Sw
 fn shapes(ctx: &CtxRef, t: &Theme) -> adw::PreferencesGroup {
     let group = adw::PreferencesGroup::builder().title(tr!("Рамка и подписи", "Frame and labels")).build();
     group.add(&spin(ctx, "border_width", tr!("Толщина рамки", "Border width"), (0.0, 10.0, 0.5), t.border_width as f64, 1));
+    group.add(&toggle(ctx, "handles", tr!("Маркеры на углах и сторонах рамки", "Handles on the frame's corners and sides"), t.handles));
     group.add(&spin(ctx, "handle_size", tr!("Размер маркеров", "Handle size"), (0.0, 20.0, 1.0), t.handle_size as f64, 0));
     group.add(&spin(ctx, "corner_radius", tr!("Скругление подписей", "Label corner radius"), (0.0, 20.0, 1.0), t.corner_radius as f64, 0));
 

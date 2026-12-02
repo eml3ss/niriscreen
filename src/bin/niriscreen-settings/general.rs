@@ -152,6 +152,16 @@ fn saving(ctx: &CtxRef) -> adw::PreferencesGroup {
 
     group.add(&switch(
         ctx,
+        tr!("Панель редактирования после выделения", "Editing toolbar after selecting"),
+        tr!(
+            "Размытие, пикселизация, текст, стрелки. Без неё снимок делается сразу",
+            "Blur, pixelate, text, arrows. Without it the capture happens at once"
+        ),
+        ctx.cfg.borrow().capture.editor,
+        |cfg, v| cfg.capture.editor = v,
+    ));
+    group.add(&switch(
+        ctx,
         tr!("Курсор на снимке", "Include the cursor"),
         tr!("Для экрана, окна и всех мониторов", "For screen, window and all-monitors captures"),
         ctx.cfg.borrow().capture.show_cursor,
