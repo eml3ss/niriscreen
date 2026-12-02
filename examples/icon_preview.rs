@@ -1,10 +1,10 @@
-//! Writes assets/niriscreen.svg (default theme) and a PNG preview sheet of the icon.
-use niriscreen::{icon, theme::Theme};
+//! Writes assets/niriscreen.svg and a PNG preview sheet of the icon.
+use niriscreen::icon;
 
 fn main() -> anyhow::Result<()> {
-    std::fs::write("assets/niriscreen.svg", icon::svg(&Theme::default()))?;
+    std::fs::write("assets/niriscreen.svg", icon::svg())?;
     let out = std::env::args().nth(1).unwrap_or_else(|| "icon-preview.png".into());
-    let svgs = [icon::svg(&Theme::default()), icon::TRAY_SVG.to_string()];
+    let svgs = [icon::svg(), icon::TRAY_SVG.to_string()];
     let sizes = [16u32, 22, 32, 64, 128];
     let (w, h) = (sizes.iter().sum::<u32>() + 12 * sizes.len() as u32 + 12, 2 * (128 + 12) + 12);
     let mut sheet = vec![0x30u8; (w * h * 4) as usize];

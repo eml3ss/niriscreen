@@ -150,6 +150,8 @@ pub struct Editor {
     history: Vec<Vec<Annotation>>,
     future: Vec<Vec<Annotation>>,
     pub drawing: Option<Annotation>,
+    /// Where the straight (Shift) part of a freehand stroke starts.
+    straight_from: Option<usize>,
     pub typing: Option<Annotation>,
     /// Output the toolbar starts on (top centre).
     home: Rect,
@@ -171,6 +173,7 @@ impl Editor {
             history: Vec::new(),
             future: Vec::new(),
             drawing: None,
+            straight_from: None,
             typing: None,
             home,
             toolbar_at: None,
@@ -274,13 +277,29 @@ impl Editor {
         }
     }
 
-    pub fn draw_to(&mut self, p: P) {
-        if let Some(a) = &mut self.drawing {
-            a.drag_to(p);
+    /// Continues the drawing to `p`. With `straight` (Shift) a pen or highlighter stroke
+    /// runs as a straight line from where it was when Shift went down; letting go of
+    /// Shift goes on freehand from the line's end.
+    pub fn draw_to(&mut self, p: P, straight: bool) {
+        let Some(a) = &mut self.drawing else { return };
+        match (straight, self.straight_from) {
+            (true, Some(anchor)) => a.straight_to(anchor, p),
+            (true, None) => {
+                self.straight_from = a.last_point();
+                match self.straight_from {
+                    Some(anchor) => a.straight_to(anchor, p),
+                    None => a.drag_to(p),
+                }
+            }
+            (false, _) => {
+                self.straight_from = None;
+                a.drag_to(p);
+            }
         }
     }
 
     pub fn end_draw(&mut self) {
+        self.straight_from = None;
         if let Some(a) = self.drawing.take() {
             if a.is_meaningful() {
                 self.push(a);
@@ -450,7 +469,7 @@ mod tests {
         let accent = Color::rgb(1, 2, 3);
         e.pick(Mode::Draw(Tool::Rect));
         e.begin((100.0, 100.0), accent);
-        e.draw_to((200.0, 150.0));
+        e.draw_to((200.0, 150.0), false);
         e.end_draw();
         e.pick(Mode::Move);
         let idx = e.shape_at((150.0, 125.0), &text).expect("rect under the pointer");
@@ -484,12 +503,37 @@ mod tests {
         assert!(!e.can_redo(), "a new annotation clears redo");
         e.pick(Mode::Draw(Tool::Rect));
         e.begin((50.0, 50.0), accent);
-        e.draw_to((51.0, 51.0));
+        e.draw_to((51.0, 51.0), false);
         e.end_draw();
         assert_eq!(e.annotations.len(), 2, "a click without a drag draws nothing");
         e.pick(Mode::Draw(Tool::Text));
         e.begin((100.0, 100.0), accent);
         e.type_char("hi");
         assert_eq!(e.take_annotations().len(), 3, "text being typed is kept");
+    }
+
+    #[test]
+    fn shift_makes_freehand_strokes_straight() {
+        let mut e = Editor::new(Rect::new(0.0, 0.0, 500.0, 500.0));
+        let accent = Color::rgb(1, 2, 3);
+        for tool in [Tool::Pen, Tool::Marker] {
+            e.pick(Mode::Draw(tool));
+            e.begin((10.0, 10.0), accent);
+            e.draw_to((20.0, 30.0), false);
+            // Shift: a straight segment from (20, 30) that follows the pointer.
+            e.draw_to((40.0, 35.0), true);
+            e.draw_to((60.0, 90.0), true);
+            e.draw_to((80.0, 40.0), true);
+            let pts = |e: &Editor| match &e.drawing.as_ref().unwrap().shape {
+                Shape::Pen { pts } | Shape::Marker { pts } => pts.clone(),
+                _ => unreachable!(),
+            };
+            assert_eq!(pts(&e), vec![(10.0, 10.0), (20.0, 30.0), (80.0, 40.0)]);
+            // Shift released: freehand again from the line's end.
+            e.draw_to((90.0, 50.0), false);
+            assert_eq!(pts(&e).len(), 4);
+            e.end_draw();
+        }
+        assert_eq!(e.annotations.len(), 2);
     }
 }

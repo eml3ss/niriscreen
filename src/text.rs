@@ -6,12 +6,12 @@
 //! and a quantised fraction, which makes the output independent of which part of the
 //! surface is being repainted (damage tracking needs pixel-identical results).
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::process::Command;
 use std::rc::Rc;
 
-use ab_glyph::{Font, FontVec, GlyphId, PxScale, ScaleFont, point};
+use ab_glyph::{Font, FontVec, GlyphId, PxScale, ScaleFont, VariableFont, point};
 use anyhow::{Context, Result};
 use tiny_skia::PixmapMut;
 
@@ -37,6 +37,8 @@ pub struct Text {
     /// Text widths are asked for several times per frame (layout, bounds, painting);
     /// kerning lookups make that the slow part for the long hint line.
     widths: RefCell<HashMap<(String, u32), (f32, f32, f32)>>,
+    /// Bold face of the same family, loaded on first use (`None`: there is none).
+    bold: OnceCell<Option<Box<Text>>>,
 }
 
 /// Fallbacks for when `fc-match` is unavailable.
@@ -47,6 +49,28 @@ const FALLBACK_FONTS: &[&str] = &[
     "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
 ];
 
+/// Font file fontconfig picks for a pattern.
+fn fc_match(pattern: &str) -> Option<String> {
+    Command::new("fc-match")
+        .args(["-f", "%{file}", pattern])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .filter(|p| !p.is_empty())
+}
+
+/// Whether a (static) font file is a bold face.
+fn fc_style_is_bold(path: &str) -> bool {
+    Command::new("fc-query")
+        .args(["-f", "%{weight}\\n", path])
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8_lossy(&o.stdout).lines().next()?.trim().parse::<f32>().ok())
+        // fontconfig weights: 80 regular, 200 bold.
+        .is_some_and(|w| w >= 180.0)
+}
+
 /// Whole pixel and quantised fraction (0..SUBPIXEL) of a coordinate.
 fn split(v: f32) -> (i32, u8) {
     let base = v.floor();
@@ -56,21 +80,43 @@ fn split(v: f32) -> (i32, u8) {
 
 impl Text {
     pub fn load(family: &str) -> Result<Text> {
-        let from_fc = Command::new("fc-match")
-            .args(["-f", "%{file}", family])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-            .filter(|p| !p.is_empty());
-        let candidates = from_fc.into_iter().chain(FALLBACK_FONTS.iter().map(|s| s.to_string()));
+        let candidates = fc_match(family).into_iter().chain(FALLBACK_FONTS.iter().map(|s| s.to_string()));
         for path in candidates {
-            let Ok(bytes) = std::fs::read(&path) else { continue };
-            if let Ok(font) = FontVec::try_from_vec(bytes) {
-                return Ok(Text { font, family: family.into(), cache: RefCell::default(), widths: RefCell::default() });
+            if let Some(t) = Text::open(&path, family, None) {
+                return Ok(t);
             }
         }
         None.context(format!("no usable font for `{family}`"))
+    }
+
+    fn open(path: &str, family: &str, weight: Option<f32>) -> Option<Text> {
+        let mut font = FontVec::try_from_vec(std::fs::read(path).ok()?).ok()?;
+        if let Some(w) = weight {
+            // A variable font (one file for all weights): set its weight axis.
+            if !font.variations().iter().any(|a| &a.tag == b"wght") || !font.set_variation(b"wght", w) {
+                return None;
+            }
+        }
+        Some(Text {
+            font,
+            family: family.into(),
+            cache: RefCell::default(),
+            widths: RefCell::default(),
+            bold: OnceCell::new(),
+        })
+    }
+
+    /// The bold face of this family, or this one if the family has no bold.
+    pub fn bold(&self) -> &Text {
+        let bold = self.bold.get_or_init(|| {
+            let path = fc_match(&format!("{}:weight=bold", self.family))?;
+            // A separate bold file, or the variable font at weight 700.
+            Text::open(&path, &self.family, None)
+                .filter(|t| t.font.variations().is_empty() && fc_style_is_bold(&path))
+                .or_else(|| Text::open(&path, &self.family, Some(700.0)))
+                .map(Box::new)
+        });
+        bold.as_deref().unwrap_or(self)
     }
 
     pub fn family(&self) -> &str {

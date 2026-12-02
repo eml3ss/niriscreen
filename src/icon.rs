@@ -1,14 +1,14 @@
 //! niriscreen icons.
 //!
 //! - App icon: a rounded tile with selection-corner brackets (the overlay's own look), a
-//!   lens and a small sparkle, coloured from a theme. `assets/niriscreen.svg` is the
-//!   default-theme rendering, installed into hicolor for the settings window.
+//!   lens and a small sparkle, in fixed colours (it does not follow the theme).
+//!   `assets/niriscreen.svg` is the same picture; `init` installs it into hicolor.
 //! - Tray icon: the same brackets and lens as a plain white glyph on transparency, like
 //!   other panel icons; it does not follow the palette.
 
 use anyhow::{Context, Result};
 
-use crate::theme::Theme;
+use crate::theme::Color;
 
 const TEMPLATE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
   <defs>
@@ -48,16 +48,20 @@ pub const TRAY_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="64
 </svg>
 "##;
 
-/// The app icon SVG with the theme's colours filled in.
-pub fn svg(theme: &Theme) -> String {
-    let surface = theme.surface.opaque();
-    let accent = theme.accent.opaque();
+/// The app icon's accent.
+const ACCENT: Color = Color::rgb(0xd8, 0x6e, 0x51);
+const SURFACE: Color = Color::rgb(0x1e, 0x1e, 0x2e);
+const ON_SURFACE: Color = Color::rgb(0xcd, 0xd6, 0xf4);
+
+/// The app icon SVG.
+pub fn svg() -> String {
+    let (surface, accent) = (SURFACE, ACCENT);
     TEMPLATE
         .replace("{surface_hi}", &surface.lighten(0.10).hex())
         .replace("{surface}", &surface.hex())
         .replace("{accent_hi}", &accent.lighten(0.30).hex())
         .replace("{accent}", &accent.hex())
-        .replace("{on_surface}", &theme.on_surface.opaque().hex())
+        .replace("{on_surface}", &ON_SURFACE.hex())
 }
 
 /// Renders the icon at `size`×`size` as ARGB32 in network byte order with straight alpha
@@ -84,15 +88,15 @@ pub fn render_rgba(svg: &str, size: u32) -> Result<Vec<u8>> {
     Ok(argb.chunks_exact(4).flat_map(|p| [p[1], p[2], p[3], p[0]]).collect())
 }
 
-/// Writes the icon (in `theme`'s colours) into the user's hicolor theme, for the settings window.
-pub fn install_user_icon(theme: &Theme) -> Result<std::path::PathBuf> {
+/// Writes the icon into the user's hicolor theme, for the launcher and settings window.
+pub fn install_user_icon() -> Result<std::path::PathBuf> {
     let base = std::env::var_os("XDG_DATA_HOME")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share"));
     let dir = base.join("icons/hicolor/scalable/apps");
     std::fs::create_dir_all(&dir)?;
     let path = dir.join("niriscreen.svg");
-    std::fs::write(&path, svg(theme))?;
+    std::fs::write(&path, svg())?;
     Ok(path)
 }
 
@@ -102,10 +106,15 @@ mod tests {
 
     #[test]
     fn renders_non_empty() {
-        for svg in [svg(&Theme::default()), TRAY_SVG.to_string()] {
+        for svg in [svg(), TRAY_SVG.to_string()] {
             let px = render_argb(&svg, 22).unwrap();
             assert_eq!(px.len(), 22 * 22 * 4);
             assert!(px.chunks(4).any(|p| p[0] == 255), "has opaque pixels");
         }
+    }
+
+    #[test]
+    fn asset_is_the_installed_icon() {
+        assert_eq!(include_str!("../assets/niriscreen.svg"), svg());
     }
 }

@@ -157,6 +157,26 @@ impl Annotation {
         }
     }
 
+    /// For freehand strokes: replaces everything after point `anchor` with a straight
+    /// segment to `p` (Shift held). Other shapes just follow the drag.
+    pub fn straight_to(&mut self, anchor: usize, p: P) {
+        match &mut self.shape {
+            Shape::Pen { pts } | Shape::Marker { pts } => {
+                pts.truncate(anchor + 1);
+                pts.push(p);
+            }
+            _ => self.drag_to(p),
+        }
+    }
+
+    /// Index of the last point of a freehand stroke.
+    pub fn last_point(&self) -> Option<usize> {
+        match &self.shape {
+            Shape::Pen { pts } | Shape::Marker { pts } => pts.len().checked_sub(1),
+            _ => None,
+        }
+    }
+
     /// Worth keeping after the drag ended (a stray click makes no shape).
     pub fn is_meaningful(&self) -> bool {
         let span = |a: &P, b: &P| (a.0 - b.0).abs().max((a.1 - b.1).abs());
@@ -205,7 +225,7 @@ impl Annotation {
             Shape::Arrow { a, b } => around(&[*a, *b], arrow_head(s as f32) as f64 + s / 2.0 + 2.0),
             Shape::Pen { pts } | Shape::Marker { pts } => around(pts, s / 2.0 + 2.0),
             Shape::Text { at, text: t } => {
-                let (w, asc, desc) = text.measure(if t.is_empty() { " " } else { t }, self.size);
+                let (w, asc, desc) = text.bold().measure(if t.is_empty() { " " } else { t }, self.size);
                 Rect::new(at.0 - 2.0, at.1 - 2.0, w as f64 + 6.0, (asc + desc) as f64 + 4.0)
             }
             Shape::Step { at, .. } => around(&[*at], s + 2.0),
@@ -393,6 +413,7 @@ pub fn paint(a: &Annotation, cv: &mut Canvas, text: &Text, source: &Pixmap, fx: 
             cv.stroke_with(polyline(pts), &m, &stroke);
         }
         Shape::Text { at, text: t } => {
+            let text = text.bold();
             let (_, asc, _) = text.measure("Ag", s);
             let x = at.0 as f32 * cv.scale;
             let y = (at.1 as f32 + asc) * cv.scale;
@@ -403,7 +424,8 @@ pub fn paint(a: &Annotation, cv: &mut Canvas, text: &Text, source: &Pixmap, fx: 
             pb.push_circle(at.0 as f32, at.1 as f32, s);
             cv.fill(pb.finish(), &c);
             let label = n.to_string();
-            let size = s * 1.15;
+            let size = s * STEP_TEXT;
+            let text = text.bold();
             let (w, asc, desc) = text.measure(&label, size);
             let ink = if luminance(a.color) > 0.6 { Color::rgb(0, 0, 0) } else { Color::rgb(255, 255, 255) };
             let x = (at.0 as f32 - w / 2.0) * cv.scale;
@@ -433,6 +455,9 @@ pub fn paint(a: &Annotation, cv: &mut Canvas, text: &Text, source: &Pixmap, fx: 
         }
     }
 }
+
+/// Step number size relative to the circle's radius.
+const STEP_TEXT: f32 = 1.3;
 
 fn line(a: P, b: P) -> Option<Path> {
     let mut pb = PathBuilder::new();

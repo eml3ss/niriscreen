@@ -424,8 +424,7 @@ fn init(force: bool) -> Result<()> {
         std::fs::write(&theme_path, serde_json::to_string_pretty(&Theme::default())? + "\n")?;
         println!("{written} {}", theme_path.display());
     }
-    let theme = Theme::load(&theme_path).unwrap_or_default();
-    println!("{written} {}", icon::install_user_icon(&theme)?.display());
+    println!("{written} {}", icon::install_user_icon()?.display());
     println!("{written} {}", desktop::install()?.display());
     Ok(())
 }

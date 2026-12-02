@@ -94,7 +94,7 @@ impl App {
                 self.cursor = Some(g);
                 match e.drag {
                     Some(Drag::Toolbar { grab }) => e.move_toolbar(grab, g, &outputs),
-                    Some(Drag::Draw) => e.draw_to(g),
+                    Some(Drag::Draw) => e.draw_to(g, self.mods.shift),
                     // While dragging out a region the toolbar does not react.
                     Some(Drag::Shape { .. }) => e.move_to(g),
                     // While dragging out a region the toolbar does not react.
@@ -279,7 +279,15 @@ impl KeyboardHandler for App {
     }
 
     fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, m: Modifiers, _: RawModifiers, _: u32) {
+        let shift_changed = m.shift != self.mods.shift;
         self.mods = m;
+        // Shift turns a freehand stroke straight (and back) without moving the pointer.
+        if let (true, Some(c), Some(e)) = (shift_changed, self.cursor, self.editor.as_mut()) {
+            if matches!(e.drag, Some(Drag::Draw)) {
+                e.draw_to(c, m.shift);
+                self.redraw_all();
+            }
+        }
     }
 
     fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32, _: &[u32], _: &[Keysym]) {}

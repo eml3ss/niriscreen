@@ -232,7 +232,7 @@ pub fn items(s: &Scene) -> Vec<Item> {
             out.push(Item::Annot(a.clone()));
         }
         if let Some(a @ Annotation { shape: annotate::Shape::Text { at, text }, .. }) = &edit.typing {
-            let (w, asc, desc) = s.text.measure(text, a.size);
+            let (w, asc, desc) = s.text.bold().measure(text, a.size);
             out.push(Item::Caret { x: (at.0 as f32 + w + 1.0).round(), y: at.1 as f32, h: asc + desc, color: a.color });
         }
         if let Some(r) = edit.outline {
@@ -1119,13 +1119,13 @@ mod tests {
                 s.ed.pick(Mode::Draw(Tool::Arrow));
             }),
             Box::new(move |s| s.ed.begin((400.0, 300.0), accent)),
-            Box::new(|s| s.ed.draw_to((520.5, 377.25))),
-            Box::new(|s| s.ed.draw_to((610.0, 420.0))),
+            Box::new(|s| s.ed.draw_to((520.5, 377.25), false)),
+            Box::new(|s| s.ed.draw_to((610.0, 420.0), false)),
             Box::new(|s| s.ed.end_draw()),
             Box::new(|s| s.ed.pick(Mode::Draw(Tool::Blur))),
             Box::new(move |s| s.ed.begin((700.0, 250.0), accent)),
-            Box::new(|s| s.ed.draw_to((820.0, 330.0))),
-            Box::new(|s| s.ed.draw_to((760.0, 300.0))),
+            Box::new(|s| s.ed.draw_to((820.0, 330.0), false)),
+            Box::new(|s| s.ed.draw_to((760.0, 300.0), false)),
             Box::new(|s| s.ed.end_draw()),
             Box::new(|s| s.ed.pick(Mode::Draw(Tool::Text))),
             Box::new(move |s| s.ed.begin((450.0, 500.0), accent)),
@@ -1198,7 +1198,7 @@ mod tests {
         let mut ed = Editor::new(Rect::new(0.0, 0.0, w as f64, h as f64));
         ed.pick(Mode::Draw(Tool::Arrow));
         ed.begin((300.0, 420.0), theme.accent);
-        ed.draw_to((520.0, 300.0));
+        ed.draw_to((520.0, 300.0), false);
         ed.end_draw();
         ed.pick(Mode::Move);
         ed.hover = Some(Hit::Tool(Tool::Pen));
@@ -1252,7 +1252,7 @@ mod tests {
         let mut ed = Editor::new(Rect::new(0.0, 0.0, 1920.0, 1080.0));
         ed.pick(Mode::Draw(Tool::Pixelate));
         ed.begin((100.0, 100.0), theme.accent);
-        ed.draw_to((600.0, 600.0));
+        ed.draw_to((600.0, 600.0), false);
         ed.end_draw();
         ed.pick(Mode::Select);
         let sel = Rect::new(300.0, 300.0, 600.0, 400.0); // its top-left edge crosses the patch

@@ -64,7 +64,7 @@ niriscreen history
 
 ## Tray and settings
 
-The tray icon is a white glyph (`icon::TRAY_SVG`) and doesn't follow the palette. Left click captures a region.
+The app icon has fixed colours (accent `#d86e51`) and the tray icon is a white glyph (`icon::TRAY_SVG`); neither follows the palette. Left click captures a region.
 The menu has every workflow, the screenshots folder, recent captures, settings and quit; quit also closes an open settings window.
 The tray watches `config.toml`, so labels and language update live.
 
@@ -117,7 +117,7 @@ click the active tool again) and select the region:
 |---|---|---|
 | Move shapes already drawn (dashed frame on hover) | V | — |
 | Rectangle, Ellipse, Arrow, Line | R, E, A, L | stroke width |
-| Pen, Highlighter | P, H | width |
+| Pen, Highlighter (hold Shift for a straight line) | P, H | width |
 | Text (click, type, Enter) | T | font size |
 | Step numbers (1, 2, 3…) | N | circle size |
 | Blur, Pixelate | B, X | strength / block size |
