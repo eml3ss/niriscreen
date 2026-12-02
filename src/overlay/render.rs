@@ -274,7 +274,10 @@ pub fn items(s: &Scene) -> Vec<Item> {
                 if y + ph > h as f32 {
                     y = tb.y as f32 - ph - 8.0;
                 }
-                let x = ((r.x + r.w / 2.0) as f32 - pw / 2.0).round().clamp(4.0, (w as f32 - pw - 4.0).max(4.0));
+                // Kept within the toolbar's width, not this surface's: on a monitor without
+                // the toolbar the tip then stays off-screen instead of being pulled onto it.
+                let (tx0, tx1) = (tb.x as f32, (tb.x + tb.w) as f32);
+                let x = ((r.x + r.w / 2.0) as f32 - pw / 2.0).round().clamp(tx0, (tx1 - pw).max(tx0));
                 out.push(Item::Label {
                     text,
                     x,
@@ -1292,6 +1295,57 @@ mod tests {
         let px = &pm.data()[i..i + 4];
         let a = theme.accent;
         assert_eq!((px[0], px[1], px[2]), (a.b, a.g, a.r), "accent border over the pixelated patch");
+    }
+
+    /// Two monitors side by side, toolbar on the left one: the right monitor shows no
+    /// tooltip (it used to be clamped onto that screen's edge).
+    #[test]
+    fn tooltip_only_on_the_toolbars_monitor() {
+        use crate::overlay::editor::{Editor, Hit, PALETTE};
+        let shot = shot();
+        let theme = Theme::default();
+        let text = Text::load("sans-serif").unwrap();
+        let backdrop = Backdrop::new(&shot, 1920, 1080, &theme);
+        let fx = FxCache::default();
+        let mut ed = Editor::new(Rect::new(0.0, 0.0, 1920.0, 1080.0));
+        ed.hover = Some(Hit::Tool(Tool::Pixelate));
+        let scene_at = |dx: f64| Scene {
+            theme: &theme,
+            text: &text,
+            backdrop: &backdrop,
+            shot: &shot,
+            cursor: None,
+            selection: None,
+            hover: None,
+            label_area: Rect::new(0.0, 0.0, 1920.0, 1080.0),
+            magnifier: false,
+            edit: Some(EditView {
+                annotations: Vec::new(),
+                typing: None,
+                toolbar: ToolbarView {
+                    tb: ed.toolbar().translated(dx, 0.0),
+                    hover: ed.hover,
+                    mode: ed.mode,
+                    swatch: ed.swatch,
+                    swatches: std::iter::once(theme.accent).chain(PALETTE).collect(),
+                    can_undo: false,
+                    can_redo: false,
+                },
+                hint: None,
+                outline: None,
+            }),
+            fx: &fx,
+        };
+        let tip = |s: &Scene| {
+            items(s)
+                .into_iter()
+                .find(|i| matches!(i, Item::Label { text, .. } if text.contains("(X)")))
+                .map(|i| bounds(s, &i).clip(1920, 1080))
+        };
+        let left = scene_at(0.0);
+        assert!(!tip(&left).unwrap().is_empty(), "visible next to the button");
+        let right = scene_at(-1920.0); // the right monitor sees the toolbar 1920 px to its left
+        assert!(tip(&right).unwrap().is_empty(), "not on the other monitor");
     }
 
     #[test]
