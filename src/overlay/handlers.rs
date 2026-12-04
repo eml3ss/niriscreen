@@ -36,28 +36,44 @@ impl PointerHandler for App {
             if let PointerEventKind::Enter { .. } = ev.kind {
                 self.cursor_icon = None; // the cursor image is per surface: set it again
             }
+            if !matches!(ev.kind, PointerEventKind::Leave { .. }) {
+                self.screen_cursor = Some(g);
+            }
+            // Ctrl + wheel zooms the picture at the pointer.
+            if let PointerEventKind::Axis { vertical, .. } = &ev.kind
+                && self.mods.ctrl
+            {
+                let steps = if vertical.discrete != 0 { vertical.discrete as f64 } else { vertical.absolute / 15.0 };
+                if steps != 0.0 {
+                    self.zoom_at(g, Some(ZOOM_STEP.powf(-steps))); // wheel up: closer
+                }
+                continue;
+            }
+            // Where the pointer is in the picture (not the same as on screen when zoomed).
+            let c = self.to_content(g);
             // The toolbar and drawing tools get the event first; otherwise it selects.
-            if self.toolbar_pointer(&ev.kind, g) {
+            if self.toolbar_pointer(&ev.kind, g, c) {
                 continue;
             }
             match ev.kind {
-                PointerEventKind::Enter { .. } => self.cursor = Some(g),
+                PointerEventKind::Enter { .. } => self.cursor = Some(c),
                 PointerEventKind::Leave { .. } => {
                     if self.drag.is_none() && self.cursor.and_then(|c| self.surface_at(c)) == Some(idx) {
                         self.cursor = None;
+                        self.screen_cursor = None;
                     }
                 }
-                PointerEventKind::Motion { .. } => self.cursor = Some(g),
+                PointerEventKind::Motion { .. } => self.cursor = Some(c),
                 PointerEventKind::Press { button: BTN_LEFT, .. } => {
-                    self.cursor = Some(g);
-                    self.drag = Some(g);
+                    self.cursor = Some(c);
+                    self.drag = Some(c);
                 }
                 PointerEventKind::Release { button: BTN_LEFT, .. } => {
                     let Some(start) = self.drag else { continue };
-                    self.cursor = Some(g);
-                    if (g.0 - start.0).hypot(g.1 - start.1) < CLICK_SLOP {
+                    self.cursor = Some(c);
+                    if (c.0 - start.0).hypot(c.1 - start.1) < CLICK_SLOP {
                         self.drag = None;
-                        self.finish_click(g);
+                        self.finish_click(c);
                     } else {
                         let rect = self.selection_global();
                         self.drag = None;
@@ -83,7 +99,7 @@ impl PointerHandler for App {
 impl App {
     /// Toolbar clicks and drags, and drawing with a tool. Returns true when the event was
     /// used here; false leaves it to region selection.
-    fn toolbar_pointer(&mut self, kind: &PointerEventKind, g: (f64, f64)) -> bool {
+    fn toolbar_pointer(&mut self, kind: &PointerEventKind, g: (f64, f64), c: (f64, f64)) -> bool {
         let accent = self.theme.accent;
         let selecting = self.drag.is_some();
         let outputs: Vec<Rect> = (0..self.surfaces.len()).map(|i| self.output_rect(i)).collect();
@@ -91,17 +107,17 @@ impl App {
         let tb = e.toolbar();
         match kind {
             PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
-                self.cursor = Some(g);
+                self.cursor = Some(c);
                 match e.drag {
                     Some(Drag::Toolbar { grab }) => e.move_toolbar(grab, g, &outputs),
-                    Some(Drag::Draw) => e.draw_to(g, self.mods.shift, self.mods.ctrl),
-                    Some(Drag::Shape { .. }) => e.move_to(g),
-                    Some(Drag::Resize { .. }) => e.resize_to(g, self.mods.shift),
+                    Some(Drag::Draw) => e.draw_to(c, self.mods.shift, self.mods.ctrl),
+                    Some(Drag::Shape { .. }) => e.move_to(c),
+                    Some(Drag::Resize { .. }) => e.resize_to(c, self.mods.shift),
                     // While dragging out a region the toolbar does not react.
                     None => {
                         e.hover = if selecting { None } else { e.hit(&tb, g) };
                         let shapes = matches!(e.mode, Mode::Move | Mode::Resize) && e.hover.is_none();
-                        e.hover_shape = if shapes { e.shape_at(g, &self.text) } else { None };
+                        e.hover_shape = if shapes { e.shape_at(c, &self.text) } else { None };
                     }
                 }
                 false // selection still tracks the cursor
@@ -136,20 +152,20 @@ impl App {
                     }
                     true
                 } else if e.mode == Mode::Move {
-                    if let Some(idx) = e.shape_at(g, &self.text) {
-                        e.begin_move(idx, g);
+                    if let Some(idx) = e.shape_at(c, &self.text) {
+                        e.begin_move(idx, c);
                     }
                     true
                 } else if e.mode == Mode::Resize {
-                    if let Some(idx) = e.shape_at(g, &self.text) {
-                        e.begin_resize(idx, g, &self.text);
+                    if let Some(idx) = e.shape_at(c, &self.text) {
+                        e.begin_resize(idx, c, &self.text);
                     }
                     true
                 } else if let Some(tool) = e.tool() {
-                    e.begin(g, accent);
+                    e.begin(c, accent);
                     // The smart eraser fills with the colour under the click.
                     if tool == Tool::Eraser {
-                        let picked = pixel_at(&self.shot, g);
+                        let picked = pixel_at(&self.shot, c);
                         match (picked, &mut e.drawing) {
                             (Some(c), Some(a)) => a.color = c,
                             _ => {
@@ -275,6 +291,9 @@ impl KeyboardHandler for App {
                 ev.keysym, ev.raw_code, self.mods.ctrl, self.mods.shift
             );
         }
+        if self.mods.ctrl && self.zoom_key(&ev) {
+            return;
+        }
         if self.toolbar_key(&ev, letter) {
             self.update_cursor_icon(conn);
             self.redraw_all();
@@ -325,6 +344,33 @@ impl KeyboardHandler for App {
     fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32, _: &[u32], _: &[Keysym]) {}
     fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {}
     fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
+}
+
+/// Zoom factor of one wheel notch or Ctrl+= / Ctrl+-.
+const ZOOM_STEP: f64 = 1.25;
+
+impl App {
+    /// Ctrl+= / Ctrl++ zoom in, Ctrl+- out, Ctrl+0 back to 1:1, at the pointer (or the
+    /// middle of the focused output when the pointer is elsewhere). Matched by keysym or
+    /// by physical key, so any layout works.
+    fn zoom_key(&mut self, ev: &KeyEvent) -> bool {
+        // evdev codes: 11 `0`, 12 `-`, 13 `=`, 74 keypad -, 78 keypad +, 82 keypad 0.
+        let factor = match (ev.keysym, ev.raw_code) {
+            (Keysym::equal | Keysym::plus | Keysym::KP_Add, _) | (_, 13 | 78) => Some(ZOOM_STEP),
+            (Keysym::minus | Keysym::underscore | Keysym::KP_Subtract, _) | (_, 12 | 74) => Some(1.0 / ZOOM_STEP),
+            (Keysym::_0 | Keysym::parenright | Keysym::KP_0 | Keysym::KP_Insert, _) | (_, 11 | 82) => None,
+            _ => return false,
+        };
+        let at = self.screen_cursor.or_else(|| {
+            let idx = self.zoom.map(|z| z.0).unwrap_or(0);
+            let o = self.output_rect(idx);
+            Some((o.x + o.w / 2.0, o.y + o.h / 2.0))
+        });
+        if let Some(at) = at {
+            self.zoom_at(at, factor);
+        }
+        true
+    }
 }
 
 /// Colour of the frozen screen at a global point.

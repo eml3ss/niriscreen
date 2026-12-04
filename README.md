@@ -90,6 +90,10 @@ Strings sit next to the code as `tr!("…", "…")` pairs.
 
 Drag: region · click a window: window · click empty space / Enter / F: whole screen ·
 C: copy the colour under the cursor · M: magnifier · right click: drop the selection / quit · Esc: cancel.
+
+Zoom: Ctrl + wheel or Ctrl+= / Ctrl+- zoom the frozen picture in and out at the pointer (on the
+monitor under it, up to 32×, crisp pixels from 2×), Ctrl+0 goes back to 1:1. Selecting,
+drawing and the colour picker work on the zoomed picture; the toolbar stays its normal size.
 `capture.window_snap = false` (or the switch in the settings) turns off the window highlight;
 a click then captures the whole monitor.
 

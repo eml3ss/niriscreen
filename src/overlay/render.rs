@@ -148,12 +148,66 @@ pub struct Backdrop {
     pub dim: Pixmap,
 }
 
+/// Zoom of one output's picture: a content point `p` (output-local logical
+/// coordinates) shows at `p × z + (tx, ty)` on the surface. UI (toolbar, pills,
+/// crosshair, magnifier) is not zoomed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct View {
+    pub z: f64,
+    pub tx: f64,
+    pub ty: f64,
+}
+
+impl View {
+    pub const IDENTITY: View = View { z: 1.0, tx: 0.0, ty: 0.0 };
+
+    pub fn is_identity(&self) -> bool {
+        *self == View::IDENTITY
+    }
+
+    pub fn point(&self, p: (f64, f64)) -> (f64, f64) {
+        (p.0 * self.z + self.tx, p.1 * self.z + self.ty)
+    }
+
+    /// Screen point → content point.
+    pub fn inv(&self, p: (f64, f64)) -> (f64, f64) {
+        ((p.0 - self.tx) / self.z, (p.1 - self.ty) / self.z)
+    }
+
+    pub fn rect(&self, r: Rect) -> Rect {
+        let (x, y) = self.point((r.x, r.y));
+        Rect::new(x, y, r.w * self.z, r.h * self.z)
+    }
+
+    /// Zoomed by `factor` around screen point `at` (which keeps showing the same content),
+    /// kept so the picture still fills a `w`×`h` surface. Zoom stays within 1..=`MAX_ZOOM`.
+    pub fn zoomed_at(&self, at: (f64, f64), factor: f64, w: f64, h: f64) -> View {
+        let z = (self.z * factor).clamp(1.0, MAX_ZOOM);
+        let c = self.inv(at);
+        let tx = (at.0 - c.0 * z).clamp(w - w * z, 0.0);
+        let ty = (at.1 - c.1 * z).clamp(h - h * z, 0.0);
+        if z == 1.0 { View::IDENTITY } else { View { z, tx, ty } }
+    }
+}
+
+/// Largest overlay zoom.
+pub const MAX_ZOOM: f64 = 32.0;
+
 impl Backdrop {
-    pub fn new(shot: &OutputShot, w: u32, h: u32, theme: &Theme) -> Backdrop {
+    pub fn new(shot: &OutputShot, w: u32, h: u32, theme: &Theme, view: View) -> Backdrop {
         let img = &shot.image;
         let src = Pixmap::from_vec(img.data.clone(), IntSize::from_wh(img.width, img.height).unwrap()).unwrap();
-        let bright = if (img.width, img.height) == (w, h) {
+        let bright = if (img.width, img.height) == (w, h) && view.is_identity() {
             src
+        } else if !view.is_identity() {
+            // Zoomed: physical pixels → content → surface. From 2× up pixels stay crisp
+            // squares (for looking closely); below that a smooth resample.
+            let mut pm = Pixmap::new(w, h).unwrap();
+            let k = (view.z * w as f64 / img.width as f64) as f32;
+            let t = Transform::from_row(k, 0.0, 0.0, k, view.tx as f32, view.ty as f32);
+            let quality = if view.z >= 2.0 { FilterQuality::Nearest } else { FilterQuality::Bicubic };
+            pm.draw_pixmap(0, 0, src.as_ref(), &PixmapPaint { quality, ..Default::default() }, t, None);
+            pm
         } else {
             // Output scale ≠ 1: the overlay is drawn at logical size.
             let mut pm = Pixmap::new(w, h).unwrap();
@@ -183,6 +237,10 @@ pub struct Scene<'a> {
     /// Edit mode (toolbar and annotations), in this surface's coordinates.
     pub edit: Option<EditView>,
     pub fx: &'a FxCache,
+    /// Zoom of this output's picture. `selection`, `hover`, the edit view's annotations
+    /// and outline are content coordinates; `cursor`, `label_area` and the toolbar are
+    /// on the surface.
+    pub view: View,
 }
 
 /// What edit mode shows on one surface.
@@ -231,7 +289,9 @@ pub enum Item {
     Label { text: String, x: f32, y: f32, bg: Color, fg: Color, border: Option<Color>, size: f32 },
     HLine(f32),
     VLine(f32),
-    Magnifier { cx: f64, cy: f64 },
+    /// Drawn next to the pointer (`cx`, `cy`), showing the picture around (`sx`, `sy`)
+    /// (the same point unless zoomed).
+    Magnifier { cx: f64, cy: f64, sx: f64, sy: f64 },
     Annot(Annotation),
     Caret { x: f32, y: f32, h: f32, color: Color },
     /// Dashed frame around a shape; `handles` adds corner squares (resize mode).
@@ -248,34 +308,39 @@ pub fn items(s: &Scene) -> Vec<Item> {
 
     // Layers: undimmed area, drawings, then the frame and its size pill on top, so
     // drawings never cover the selection's border.
+    // Content geometry goes through the zoom; sizes in labels stay the picture's own.
+    let v = s.view;
     let sel = s.selection.filter(|r| r.w >= 1.0 && r.h >= 1.0);
     let hover = if sel.is_none() { s.hover } else { None };
     if let Some(r) = sel.or(hover.map(|w| w.rect)) {
-        out.push(Item::Reveal(r));
+        out.push(Item::Reveal(v.rect(r)));
     }
 
     if let Some(edit) = &s.edit {
+        let zoom = |a: &Annotation| if v.is_identity() { a.clone() } else { a.zoomed(v.z, v.tx, v.ty) };
         for a in &edit.annotations {
-            out.push(Item::Annot(a.clone()));
+            out.push(Item::Annot(zoom(a)));
         }
-        if let Some(a @ Annotation { shape: annotate::Shape::Text { at, text }, .. }) = &edit.typing {
-            let (w, asc, desc) = s.text.bold().measure(text, a.size);
-            out.push(Item::Caret { x: (at.0 as f32 + w + 1.0).round(), y: at.1 as f32, h: asc + desc, color: a.color });
+        if let Some(typing) = &edit.typing {
+            if let a @ Annotation { shape: annotate::Shape::Text { at, text }, .. } = &zoom(typing) {
+                let (w, asc, desc) = s.text.bold().measure(text, a.size);
+                out.push(Item::Caret { x: (at.0 as f32 + w + 1.0).round(), y: at.1 as f32, h: asc + desc, color: a.color });
+            }
         }
         if let Some(r) = edit.outline {
-            out.push(Item::Outline { r, handles: edit.toolbar.mode == Mode::Resize });
+            out.push(Item::Outline { r: v.rect(r), handles: edit.toolbar.mode == Mode::Resize });
         }
     }
 
     if let Some(sel) = sel {
-        out.push(Item::Selection(sel));
+        out.push(Item::Selection(v.rect(sel)));
         let label = format!("{} × {}", (sel.w * scale).round(), (sel.h * scale).round());
-        out.push(tag(s, label, sel, s.label_area));
+        out.push(tag(s, label, v.rect(sel), s.label_area));
     } else if let Some(win) = hover {
-        out.push(Item::Hover(win.rect));
+        out.push(Item::Hover(v.rect(win.rect)));
         let name = if win.title.is_empty() { win.app_id.as_str() } else { win.title.as_str() };
         let label = format!("{}  ·  {} × {}", ellipsize(name, 48), (win.rect.w * scale).round(), (win.rect.h * scale).round());
-        out.push(tag(s, label, win.rect, Rect::new(0.0, 0.0, w as f64, h as f64)));
+        out.push(tag(s, label, v.rect(win.rect), Rect::new(0.0, 0.0, w as f64, h as f64)));
     }
 
     if let Some((cx, cy)) = s.cursor {
@@ -284,7 +349,9 @@ pub fn items(s: &Scene) -> Vec<Item> {
             out.push(Item::VLine(cx.floor() as f32));
         }
         if s.magnifier && t.magnifier.enabled {
-            out.push(Item::Magnifier { cx, cy });
+            // Shown at the pointer, reading the picture under it.
+            let (sx, sy) = v.inv((cx, cy));
+            out.push(Item::Magnifier { cx, cy, sx, sy });
         }
     }
 
@@ -360,8 +427,8 @@ pub fn bounds(s: &Scene, item: &Item) -> IRect {
         }
         Item::HLine(y) => IRect::new(0, *y as i32, w as i32, 1),
         Item::VLine(x) => IRect::new(*x as i32, 0, 1, h as i32),
-        Item::Magnifier { cx, cy } => {
-            let m = magnifier_layout(s, *cx, *cy);
+        Item::Magnifier { cx, cy, sx, sy } => {
+            let m = magnifier_layout(s, *cx, *cy, *sx, *sy);
             IRect::around(m.bounds, t.border_width.max(1.0) as f64 + 2.0)
         }
         Item::Annot(a) => IRect::around(a.bounds(s.text), 1.0),
@@ -538,7 +605,7 @@ fn paint_item(s: &Scene, item: &Item, tg: &mut Target, region: IRect) {
             let h = s.size().1 as f32;
             tg.fill_rect(tg.rect(*x, 0.0, 1.0, h), &paint(t.crosshair()));
         }
-        Item::Magnifier { cx, cy } => magnifier(s, tg, *cx, *cy),
+        Item::Magnifier { cx, cy, sx, sy } => magnifier(s, tg, *cx, *cy, *sx, *sy),
         Item::Annot(a) => {
             let (ox, oy) = (tg.ox, tg.oy);
             let mut cv = annotate::Canvas { pm: &mut tg.pm, scale: 1.0, ox, oy };
@@ -947,7 +1014,7 @@ struct MagnifierLayout {
     bounds: Rect,
 }
 
-fn magnifier_layout(s: &Scene, cx: f64, cy: f64) -> MagnifierLayout {
+fn magnifier_layout(s: &Scene, cx: f64, cy: f64, sx: f64, sy: f64) -> MagnifierLayout {
     let t = s.theme;
     let n = t.magnifier.pixels.clamp(3, 61) as i64 | 1; // odd, so there is a centre pixel
     let zoom = t.magnifier.zoom.clamp(2, 32) as f32;
@@ -966,7 +1033,7 @@ fn magnifier_layout(s: &Scene, cx: f64, cy: f64) -> MagnifierLayout {
         y = (cy as f32 - 24.0 - side - readout_h).floor();
     }
     let scale = s.shot.scale();
-    let (px, py) = ((cx * scale).floor() as i64, (cy * scale).floor() as i64);
+    let (px, py) = ((sx * scale).floor() as i64, (sy * scale).floor() as i64);
     let bgra = s.shot.image.pixel(px, py).unwrap_or([0, 0, 0, 255]);
     let label = format!("{px}, {py}   {}", Color::rgb(bgra[2], bgra[1], bgra[0]).hex());
     let (lw, lh) = pill_size(s, &label);
@@ -975,9 +1042,9 @@ fn magnifier_layout(s: &Scene, cx: f64, cy: f64) -> MagnifierLayout {
     MagnifierLayout { x, y, side, n, zoom, px, py, label, bounds }
 }
 
-fn magnifier(s: &Scene, tg: &mut Target, cx: f64, cy: f64) {
+fn magnifier(s: &Scene, tg: &mut Target, cx: f64, cy: f64, sx: f64, sy: f64) {
     let t = s.theme;
-    let MagnifierLayout { x, y, side, n, zoom: z, px, py, label, .. } = magnifier_layout(s, cx, cy);
+    let MagnifierLayout { x, y, side, n, zoom: z, px, py, label, .. } = magnifier_layout(s, cx, cy, sx, sy);
 
     // Sample physical pixels around the cursor (cells are pixel-aligned: no AA needed).
     let half = n / 2;
@@ -1017,8 +1084,8 @@ fn magnifier(s: &Scene, tg: &mut Target, cx: f64, cy: f64) {
 
 pub fn hints() -> &'static str {
     crate::tr!(
-        "Тяни — область   ·   Клик — окно / экран   ·   Enter — весь экран   ·   C — цвет   ·   M — лупа   ·   Esc — отмена",
-        "Drag: region   ·   Click: window / screen   ·   Enter: full screen   ·   C: colour   ·   M: magnifier   ·   Esc: cancel"
+        "Тяни — область   ·   Клик — окно / экран   ·   Enter — весь экран   ·   C — цвет   ·   M — лупа   ·   Ctrl+колесо — масштаб   ·   Esc — отмена",
+        "Drag: region   ·   Click: window / screen   ·   Enter: full screen   ·   C: colour   ·   M: magnifier   ·   Ctrl+wheel: zoom   ·   Esc: cancel"
     )
 }
 
@@ -1057,7 +1124,7 @@ mod tests {
         let shot = shot();
         let theme = Theme::default();
         let text = Text::load("sans-serif").unwrap();
-        let backdrop = Backdrop::new(&shot, 1920, 1080, &theme);
+        let backdrop = Backdrop::new(&shot, 1920, 1080, &theme, View::IDENTITY);
         let fx = FxCache::default();
         let scene = |c: (f64, f64), sel: Option<Rect>| Scene {
             theme: &theme,
@@ -1071,6 +1138,7 @@ mod tests {
             magnifier: true,
             edit: None,
             fx: &fx,
+            view: View::IDENTITY,
         };
         let frames = [
             scene((400.0, 300.0), None),
@@ -1127,7 +1195,7 @@ mod tests {
         let shot = shot();
         let theme = Theme::default();
         let text = Text::load("sans-serif").unwrap();
-        let backdrop = Backdrop::new(&shot, 1920, 1080, &theme);
+        let backdrop = Backdrop::new(&shot, 1920, 1080, &theme, View::IDENTITY);
         let fx = FxCache::default();
         let s = Scene {
             theme: &theme,
@@ -1141,6 +1209,7 @@ mod tests {
             magnifier: false,
             edit: None,
             fx: &fx,
+            view: View::IDENTITY,
         };
         let its = items(&s);
         let label = its.iter().find(|i| matches!(i, Item::Label { text, .. } if text.contains('×'))).unwrap();
@@ -1162,7 +1231,7 @@ mod tests {
         let shot = shot();
         let theme = Theme::default();
         let text = Text::load("sans-serif").unwrap();
-        let backdrop = Backdrop::new(&shot, 1920, 1080, &theme);
+        let backdrop = Backdrop::new(&shot, 1920, 1080, &theme, View::IDENTITY);
         let fx = FxCache::default();
         struct St {
             ed: Editor,
@@ -1213,6 +1282,7 @@ mod tests {
                     }),
                 }),
                 fx: &fx,
+                view: View::IDENTITY,
             }
         };
         let accent = theme.accent;
@@ -1310,7 +1380,7 @@ mod tests {
         let (w, h) = (o.logical.w as u32, o.logical.h as u32);
         let theme = Theme::load(&crate::paths::default_theme_file()).unwrap_or_default();
         let text = Text::load(&theme.font.family).unwrap();
-        let backdrop = Backdrop::new(o, w, h, &theme);
+        let backdrop = Backdrop::new(o, w, h, &theme, View::IDENTITY);
         let fx = FxCache::default();
         let mut ed = Editor::new(Rect::new(0.0, 0.0, w as f64, h as f64));
         ed.pick(Mode::Draw(Tool::Arrow));
@@ -1350,6 +1420,7 @@ mod tests {
                 outline,
             }),
             fx: &fx,
+            view: View::IDENTITY,
         };
         let its = items(&scene);
         let mut pm = Pixmap::new(w, h).unwrap();
@@ -1365,7 +1436,7 @@ mod tests {
         let shot = shot();
         let theme = Theme::default();
         let text = Text::load("sans-serif").unwrap();
-        let backdrop = Backdrop::new(&shot, 1920, 1080, &theme);
+        let backdrop = Backdrop::new(&shot, 1920, 1080, &theme, View::IDENTITY);
         let fx = FxCache::default();
         let mut ed = Editor::new(Rect::new(0.0, 0.0, 1920.0, 1080.0));
         ed.pick(Mode::Draw(Tool::Pixelate));
@@ -1401,6 +1472,7 @@ mod tests {
                 outline: None,
             }),
             fx: &fx,
+            view: View::IDENTITY,
         };
         let its = items(&scene);
         let pos = |f: &dyn Fn(&Item) -> bool| its.iter().position(|i| f(i)).unwrap();
@@ -1424,7 +1496,7 @@ mod tests {
         let shot = shot();
         let theme = Theme::default();
         let text = Text::load("sans-serif").unwrap();
-        let backdrop = Backdrop::new(&shot, 1920, 1080, &theme);
+        let backdrop = Backdrop::new(&shot, 1920, 1080, &theme, View::IDENTITY);
         let fx = FxCache::default();
         let mut ed = Editor::new(Rect::new(0.0, 0.0, 1920.0, 1080.0));
         ed.hover = Some(Hit::Tool(Tool::Pixelate));
@@ -1455,6 +1527,7 @@ mod tests {
                 outline: None,
             }),
             fx: &fx,
+            view: View::IDENTITY,
         };
         let tip = |s: &Scene| {
             items(s)
@@ -1497,7 +1570,7 @@ mod tests {
         let shot = shot();
         let theme = Theme::default();
         let text = Text::load("sans-serif").unwrap();
-        let backdrop = Backdrop::new(&shot, 1920, 1080, &theme);
+        let backdrop = Backdrop::new(&shot, 1920, 1080, &theme, View::IDENTITY);
         let fx = FxCache::default();
         let mut canvas = vec![0u8; 1920 * 1080 * 4];
         for (name, dragging) in [("crosshair+magnifier", false), ("dragging", true)] {
@@ -1518,6 +1591,7 @@ mod tests {
                     magnifier: true,
                     edit: None,
                     fx: &fx,
+                    view: View::IDENTITY,
                 };
                 let cur = items(&s);
                 let t0 = Instant::now();
@@ -1542,5 +1616,76 @@ mod tests {
                 px as f64 * 100.0 / ((n - 1) as f64 * 1920.0 * 1080.0)
             );
         }
+    }
+
+    #[test]
+    fn zoom_keeps_the_point_under_the_pointer() {
+        let v = View::IDENTITY.zoomed_at((400.0, 300.0), 2.0, 1920.0, 1080.0);
+        assert_eq!(v.point((400.0, 300.0)), (400.0, 300.0), "the point under the pointer stays");
+        assert_eq!(v.z, 2.0);
+        let v2 = v.zoomed_at((1000.0, 500.0), 1.5, 1920.0, 1080.0);
+        let before = v.inv((1000.0, 500.0));
+        let after = v2.inv((1000.0, 500.0));
+        assert!((before.0 - after.0).abs() < 1e-9 && (before.1 - after.1).abs() < 1e-9);
+        // Whatever the steps, the picture fills the surface: no empty margin at any edge.
+        let mut z = View::IDENTITY;
+        for (at, f) in [((5.0, 5.0), 4.0), ((1900.0, 1070.0), 0.6), ((960.0, 2.0), 3.0), ((0.0, 1079.0), 0.7)] {
+            z = z.zoomed_at(at, f, 1920.0, 1080.0);
+            let (tl, br) = (z.inv((0.0, 0.0)), z.inv((1920.0, 1080.0)));
+            assert!(tl.0 >= -1e-9 && tl.1 >= -1e-9 && br.0 <= 1920.0 + 1e-9 && br.1 <= 1080.0 + 1e-9, "{z:?}");
+        }
+        // Zooming back out to 1 is the identity again.
+        assert!(v.zoomed_at((10.0, 10.0), 0.5, 1920.0, 1080.0).is_identity());
+        assert_eq!(v.zoomed_at((10.0, 10.0), 1000.0, 1920.0, 1080.0).z, MAX_ZOOM);
+    }
+
+    /// Damage tracking stays pixel-exact on a zoomed output (selection drawn through the
+    /// zoom, crosshair and magnifier at the pointer).
+    #[test]
+    fn zoomed_partial_repaint_matches_full() {
+        let shot = shot();
+        let theme = Theme::default();
+        let text = Text::load("sans-serif").unwrap();
+        let view = View::IDENTITY.zoomed_at((700.0, 400.0), 2.5, 1920.0, 1080.0);
+        let backdrop = Backdrop::new(&shot, 1920, 1080, &theme, view);
+        let fx = FxCache::default();
+        let scene = |c: (f64, f64), sel: Option<Rect>| Scene {
+            theme: &theme,
+            text: &text,
+            backdrop: &backdrop,
+            shot: &shot,
+            cursor: Some(c),
+            selection: sel,
+            hover: None,
+            label_area: Rect::new(0.0, 0.0, 1920.0, 1080.0),
+            magnifier: true,
+            edit: None,
+            fx: &fx,
+            view,
+        };
+        let frames = [
+            scene((700.0, 400.0), None),
+            scene((710.5, 405.25), None),
+            scene((900.0, 600.0), Some(Rect::from_points((600.0, 350.0), (680.3, 420.7)))),
+            scene((950.0, 640.0), Some(Rect::from_points((600.0, 350.0), (700.1, 436.9)))),
+            scene((300.0, 200.0), None),
+        ];
+        let first = items(&frames[0]);
+        let mut pm = full(&frames[0], &first);
+        let mut prev = first;
+        for s in &frames[1..] {
+            let cur = items(s);
+            let prev_b: Vec<IRect> = prev.iter().map(|i| bounds(s, i)).collect();
+            for r in normalize(&damage(s, &prev, &prev_b, &cur), 1920, 1080) {
+                repaint(s, &cur, r, pm.data_mut(), 1920, 1080);
+            }
+            assert!(pm.data() == full(s, &cur).data(), "frame {:?} differs from a full repaint", s.cursor);
+            prev = cur;
+        }
+        // The selection shows 2.5× larger on screen; its size label is the picture's.
+        let its = items(&frames[2]);
+        let sel = its.iter().find_map(|i| if let Item::Selection(r) = i { Some(*r) } else { None }).unwrap();
+        assert!((sel.w - 80.3 * 2.5).abs() < 1e-6);
+        assert!(its.iter().any(|i| matches!(i, Item::Label { text, .. } if text == "80 × 71")));
     }
 }

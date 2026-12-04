@@ -251,6 +251,14 @@ impl Annotation {
         }
     }
 
+    /// As shown at zoom `z` with offset (`dx`, `dy`): points and sizes (stroke widths,
+    /// text, blur strength) all scale.
+    pub fn zoomed(&self, z: f64, dx: f64, dy: f64) -> Annotation {
+        let mut out = self.mapped(|p| (p.0 * z + dx, p.1 * z + dy));
+        out.size = self.size * z as f32;
+        out
+    }
+
     /// The same annotation with every point passed through `m`.
     fn mapped(&self, m: impl Fn(&P) -> P) -> Annotation {
         let shape = match &self.shape {

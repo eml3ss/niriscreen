@@ -47,7 +47,7 @@ use crate::theme::{Theme, watch};
 use crate::annotate::{Annotation, FxCache};
 use crate::tr;
 use editor::{Drag, Editor, Mode, PALETTE};
-use render::{Backdrop, EditView, IRect, Item, Scene, Target, ToolbarView};
+use render::{Backdrop, EditView, IRect, Item, Scene, Target, ToolbarView, View};
 use crate::text::Text;
 
 #[derive(Debug)]
@@ -163,7 +163,13 @@ struct App {
 
     /// Pointer and drag start in global layout coordinates, so a selection can cross
     /// from one output to the next.
+    /// Where the pointer is in the picture (content coordinates; differs from the
+    /// screen position while zoomed). Selection, drawing and window highlight use it.
     cursor: Option<(f64, f64)>,
+    /// The pointer on screen (global layout coordinates): toolbar, crosshair, zoom focus.
+    screen_cursor: Option<(f64, f64)>,
+    /// The zoomed output (surface index) and its view; the others show the picture 1:1.
+    zoom: Option<(usize, View)>,
     drag: Option<(f64, f64)>,
     result: Option<Selection>,
 
@@ -233,6 +239,8 @@ pub fn select(
             paint_time: Default::default(),
         }),
         cursor: None,
+        screen_cursor: None,
+        zoom: None,
         drag: None,
         result: None,
         editor: None,
@@ -373,6 +381,66 @@ impl App {
     }
 
     /// The cursor in this output's coordinates, if it is on this output.
+    /// Zoom of output `idx`.
+    fn view(&self, idx: usize) -> View {
+        match self.zoom {
+            Some((i, v)) if i == idx => v,
+            _ => View::IDENTITY,
+        }
+    }
+
+    /// Screen point (global) → point in the picture (global).
+    pub(crate) fn to_content(&self, g: (f64, f64)) -> (f64, f64) {
+        let Some((idx, v)) = self.zoom else { return g };
+        let o = self.output_rect(idx);
+        if !o.contains(g) {
+            return g;
+        }
+        let c = v.inv((g.0 - o.x, g.1 - o.y));
+        (c.0 + o.x, c.1 + o.y)
+    }
+
+    /// Zooms by `factor` around screen point `at` (global), on the output under it;
+    /// `None` resets the zoom.
+    pub(crate) fn zoom_at(&mut self, at: (f64, f64), factor: Option<f64>) {
+        let Some(idx) = self.surface_at(at) else { return };
+        let o = self.output_rect(idx);
+        let new = match factor {
+            None => None,
+            Some(f) => {
+                let v = self.view(idx).zoomed_at((at.0 - o.x, at.1 - o.y), f, o.w, o.h);
+                (!v.is_identity()).then_some((idx, v))
+            }
+        };
+        if new == self.zoom {
+            return;
+        }
+        // The outputs whose zoom changes get a backdrop for the new view.
+        for i in [self.zoom.map(|z| z.0), new.map(|z| z.0)].into_iter().flatten() {
+            self.surfaces[i].backdrop = None;
+        }
+        self.zoom = new;
+        self.fx = FxCache::default(); // blur and pixelate patches are cut from the backdrop
+        // The pointer now points at another part of the picture.
+        self.cursor = self.screen_cursor.map(|g| self.to_content(g)).or(self.cursor);
+        if let Some(e) = &mut self.editor {
+            let c = self.cursor;
+            if let (Some(c), Some(editor::Drag::Draw)) = (c, e.drag) {
+                e.draw_to(c, self.mods.shift, self.mods.ctrl);
+            }
+        }
+        self.redraw_all();
+    }
+
+    /// The pointer on output `idx`'s surface, if it is there.
+    fn screen_local(&self, idx: usize) -> Option<(f64, f64)> {
+        let c = self.screen_cursor?;
+        (self.surface_at(c) == Some(idx)).then(|| {
+            let o = self.output_rect(idx);
+            (c.0 - o.x, c.1 - o.y)
+        })
+    }
+
     fn local_cursor(&self, idx: usize) -> Option<(f64, f64)> {
         let c = self.cursor?;
         (self.surface_at(c) == Some(idx)).then(|| {
@@ -445,11 +513,11 @@ impl App {
             Some(b) => b,
             None => {
                 self.surfaces[idx].invalidate();
-                Backdrop::new(&self.shot.outputs[self.surfaces[idx].shot], w, h, &self.theme)
+                Backdrop::new(&self.shot.outputs[self.surfaces[idx].shot], w, h, &self.theme, self.view(idx))
             }
         };
         // Drawing tools and the toolbar hide the selection crosshair and magnifier.
-        let cursor = if self.tool_mode() { None } else { self.local_cursor(idx) };
+        let cursor = if self.tool_mode() { None } else { self.screen_local(idx) };
         let selection = self.selection(idx);
         let label_area = self.label_area(idx);
         let edit = self.edit_view(idx);
@@ -467,6 +535,7 @@ impl App {
             magnifier: self.magnifier,
             edit,
             fx: &self.fx,
+            view: self.view(idx),
         };
         let t0 = std::time::Instant::now();
         let items = render::items(&scene);
