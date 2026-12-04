@@ -199,7 +199,7 @@ impl Backdrop {
         let bright = if (img.width, img.height) == (w, h) && view.is_identity() {
             Pixmap::from_vec(img.data.clone(), IntSize::from_wh(w, h).unwrap()).unwrap()
         } else if !view.is_identity() {
-            // Zoomed: rebuilt on every Ctrl+mouse pan step, so done by hand on all cores.
+            // Zoomed: rebuilt on every Ctrl+drag pan step, so done by hand on all cores.
             zoomed(img, w, h, view)
         } else {
             // Output scale ≠ 1: the overlay is drawn at logical size.
@@ -265,7 +265,8 @@ fn zoomed(img: &crate::capture::Image, w: u32, h: u32, view: View) -> Pixmap {
 fn dimmed(bright: &Pixmap, c: Color) -> Pixmap {
     let mut out = bright.clone();
     let a = c.a as u32;
-    let over = [c.b, c.g, c.r, c.a].map(|v| (v as u32 * a + 127) / 255);
+    // Premultiplied colour; its alpha stays `a` (the result is opaque over an opaque shot).
+    let over = [(c.b as u32 * a + 127) / 255, (c.g as u32 * a + 127) / 255, (c.r as u32 * a + 127) / 255, a];
     let keep = 255 - a;
     let stride = bright.width() as usize * 4;
     let h = bright.height() as usize;
@@ -1142,8 +1143,8 @@ fn magnifier(s: &Scene, tg: &mut Target, cx: f64, cy: f64, sx: f64, sy: f64) {
 
 pub fn hints() -> &'static str {
     crate::tr!(
-        "Тяни — область   ·   Клик — окно / экран   ·   Enter — весь экран   ·   C — цвет   ·   M — лупа   ·   Ctrl+колесо — масштаб, Ctrl+мышь — сдвиг   ·   Esc — отмена",
-        "Drag: region   ·   Click: window / screen   ·   Enter: full screen   ·   C: colour   ·   M: magnifier   ·   Ctrl+wheel: zoom, Ctrl+mouse: pan   ·   Esc: cancel"
+        "Тяни — область   ·   Клик — окно / экран   ·   Enter — весь экран   ·   C — цвет   ·   M — лупа   ·   Ctrl+колесо — масштаб, Ctrl+перетаскивание — сдвиг   ·   Esc — отмена",
+        "Drag: region   ·   Click: window / screen   ·   Enter: full screen   ·   C: colour   ·   M: magnifier   ·   Ctrl+wheel: zoom, Ctrl+drag: pan   ·   Esc: cancel"
     )
 }
 
@@ -1699,6 +1700,19 @@ mod tests {
 
     /// Damage tracking stays pixel-exact on a zoomed output (selection drawn through the
     /// zoom, crosshair and magnifier at the pointer).
+    #[test]
+    fn zoomed_backdrop_is_opaque() {
+        // The overlay must hide the desktop: no see-through pixels, dimmed or not.
+        let theme = Theme::default();
+        for z in [1.0, 1.5, 2.5] {
+            let view = View::IDENTITY.zoomed_at((700.0, 400.0), z, 1920.0, 1080.0);
+            let b = Backdrop::new(&shot(), 1920, 1080, &theme, view);
+            for pm in [&b.bright, &b.dim] {
+                assert!(pm.data().chunks_exact(4).all(|px| px[3] == 255), "zoom {z}");
+            }
+        }
+    }
+
     #[test]
     fn zoomed_partial_repaint_matches_full() {
         let shot = shot();

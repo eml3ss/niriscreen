@@ -168,6 +168,8 @@ struct App {
     cursor: Option<(f64, f64)>,
     /// The pointer on screen (global layout coordinates): toolbar, crosshair, zoom focus.
     screen_cursor: Option<(f64, f64)>,
+    /// Ctrl + button drag moving the zoomed picture: the last pointer position (global).
+    panning: Option<(f64, f64)>,
     /// The zoomed output (surface index) and its view; the others show the picture 1:1.
     zoom: Option<(usize, View)>,
     drag: Option<(f64, f64)>,
@@ -240,6 +242,7 @@ pub fn select(
         }),
         cursor: None,
         screen_cursor: None,
+        panning: None,
         zoom: None,
         drag: None,
         result: None,
@@ -415,18 +418,13 @@ impl App {
         self.set_zoom(new);
     }
 
-    /// Ctrl + mouse: moving the pointer from `from` to `to` (global, on screen) moves the
-    /// zoomed view along with it, scaled so that crossing the monitor once crosses the
-    /// whole zoomed picture (the pointer stops at the screen edge).
+    /// Ctrl + drag: the zoomed picture follows the pointer moving from `from` to `to`
+    /// (global, on screen), as if grabbed, up to its edges.
     pub(crate) fn pan(&mut self, from: (f64, f64), to: (f64, f64)) {
         let Some((idx, v)) = self.zoom else { return };
         let o = self.output_rect(idx);
-        if !o.contains(to) {
-            return;
-        }
-        let k = v.z - 1.0;
-        let tx = (v.tx - (to.0 - from.0) * k).clamp(o.w - o.w * v.z, 0.0);
-        let ty = (v.ty - (to.1 - from.1) * k).clamp(o.h - o.h * v.z, 0.0);
+        let tx = (v.tx + to.0 - from.0).clamp(o.w - o.w * v.z, 0.0);
+        let ty = (v.ty + to.1 - from.1).clamp(o.h - o.h * v.z, 0.0);
         self.set_zoom(Some((idx, View { tx, ty, ..v })));
     }
 

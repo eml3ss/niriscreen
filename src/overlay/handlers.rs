@@ -36,13 +36,28 @@ impl PointerHandler for App {
             if let PointerEventKind::Enter { .. } = ev.kind {
                 self.cursor_icon = None; // the cursor image is per surface: set it again
             }
-            let prev = self.screen_cursor;
             if !matches!(ev.kind, PointerEventKind::Leave { .. }) {
                 self.screen_cursor = Some(g);
             }
-            // Ctrl + mouse moves around the zoomed picture.
-            if let (PointerEventKind::Motion { .. }, true, Some(from)) = (&ev.kind, self.mods.ctrl, prev) {
-                self.pan(from, g);
+            // Ctrl + drag moves the zoomed picture around.
+            let on_zoomed = self.zoom.is_some_and(|(z, _)| self.output_rect(z).contains(g));
+            match (&ev.kind, self.panning) {
+                (PointerEventKind::Press { button: BTN_LEFT, .. }, None) if self.mods.ctrl && on_zoomed => {
+                    self.panning = Some(g);
+                    self.update_cursor_icon(conn);
+                    continue;
+                }
+                (PointerEventKind::Motion { .. }, Some(from)) => {
+                    self.panning = Some(g);
+                    self.pan(from, g);
+                    continue;
+                }
+                (PointerEventKind::Release { button: BTN_LEFT, .. }, Some(_)) => {
+                    self.panning = None;
+                    self.update_cursor_icon(conn);
+                    continue;
+                }
+                _ => {}
             }
             // Ctrl + wheel zooms the picture at the pointer.
             if let PointerEventKind::Axis { vertical, .. } = &ev.kind
@@ -220,9 +235,10 @@ impl App {
 
     /// Cursor image for what a click would do.
     fn update_cursor_icon(&mut self, conn: &Connection) {
-        let panning = self.mods.ctrl && self.zoom.is_some();
+        let grab = self.mods.ctrl && self.zoom.is_some();
         let icon = match &self.editor {
-            _ if panning => CursorIcon::AllScroll,
+            _ if self.panning.is_some() => CursorIcon::Grabbing,
+            _ if grab => CursorIcon::Grab,
             Some(e) => match (e.drag, e.hover, e.mode) {
                 (Some(Drag::Toolbar { .. } | Drag::Shape { .. }), _, _) => CursorIcon::Grabbing,
                 (Some(Drag::Resize { anchor, corner, .. }), _, _) => resize_cursor(anchor, corner),
