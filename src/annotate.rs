@@ -575,7 +575,7 @@ fn luminance(c: Color) -> f32 {
 
 /// Splits `rows` rows of `stride` bytes into bands and runs `f(first_row, band)` on each
 /// band in parallel.
-fn par_rows(dst: &mut [u8], stride: usize, rows: usize, f: impl Fn(usize, &mut [u8]) + Sync) {
+pub(crate) fn par_rows(dst: &mut [u8], stride: usize, rows: usize, f: impl Fn(usize, &mut [u8]) + Sync) {
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16);
     // Small jobs are not worth a thread.
     let per = rows.div_ceil(threads).max((1 << 16) / stride.max(1) + 1);

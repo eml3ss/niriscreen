@@ -36,8 +36,13 @@ impl PointerHandler for App {
             if let PointerEventKind::Enter { .. } = ev.kind {
                 self.cursor_icon = None; // the cursor image is per surface: set it again
             }
+            let prev = self.screen_cursor;
             if !matches!(ev.kind, PointerEventKind::Leave { .. }) {
                 self.screen_cursor = Some(g);
+            }
+            // Ctrl + mouse moves around the zoomed picture.
+            if let (PointerEventKind::Motion { .. }, true, Some(from)) = (&ev.kind, self.mods.ctrl, prev) {
+                self.pan(from, g);
             }
             // Ctrl + wheel zooms the picture at the pointer.
             if let PointerEventKind::Axis { vertical, .. } = &ev.kind
@@ -46,6 +51,7 @@ impl PointerHandler for App {
                 let steps = if vertical.discrete != 0 { vertical.discrete as f64 } else { vertical.absolute / 15.0 };
                 if steps != 0.0 {
                     self.zoom_at(g, Some(ZOOM_STEP.powf(-steps))); // wheel up: closer
+                    self.update_cursor_icon(conn);
                 }
                 continue;
             }
@@ -110,7 +116,7 @@ impl App {
                 self.cursor = Some(c);
                 match e.drag {
                     Some(Drag::Toolbar { grab }) => e.move_toolbar(grab, g, &outputs),
-                    Some(Drag::Draw) => e.draw_to(c, self.mods.shift, self.mods.ctrl),
+                    Some(Drag::Draw) => e.draw_to(c, self.mods.shift, self.mods.alt),
                     Some(Drag::Shape { .. }) => e.move_to(c),
                     Some(Drag::Resize { .. }) => e.resize_to(c, self.mods.shift),
                     // While dragging out a region the toolbar does not react.
@@ -214,7 +220,9 @@ impl App {
 
     /// Cursor image for what a click would do.
     fn update_cursor_icon(&mut self, conn: &Connection) {
+        let panning = self.mods.ctrl && self.zoom.is_some();
         let icon = match &self.editor {
+            _ if panning => CursorIcon::AllScroll,
             Some(e) => match (e.drag, e.hover, e.mode) {
                 (Some(Drag::Toolbar { .. } | Drag::Shape { .. }), _, _) => CursorIcon::Grabbing,
                 (Some(Drag::Resize { anchor, corner, .. }), _, _) => resize_cursor(anchor, corner),
@@ -292,6 +300,7 @@ impl KeyboardHandler for App {
             );
         }
         if self.mods.ctrl && self.zoom_key(&ev) {
+            self.update_cursor_icon(conn);
             return;
         }
         if self.toolbar_key(&ev, letter) {
@@ -326,14 +335,18 @@ impl KeyboardHandler for App {
         }
     }
 
-    fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, m: Modifiers, _: RawModifiers, _: u32) {
-        let changed = m.shift != self.mods.shift || m.ctrl != self.mods.ctrl;
+    fn update_modifiers(&mut self, conn: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, m: Modifiers, _: RawModifiers, _: u32) {
+        let changed = m.shift != self.mods.shift || m.alt != self.mods.alt;
+        let ctrl_changed = m.ctrl != self.mods.ctrl;
         self.mods = m;
-        // Shift / Ctrl turn a stroke straight or snapped (and back), or a resize
+        if ctrl_changed {
+            self.update_cursor_icon(conn);
+        }
+        // Shift / Alt turn a stroke straight or snapped (and back), or a resize
         // proportional, without moving the pointer.
         if let (true, Some(c), Some(e)) = (changed, self.cursor, self.editor.as_mut()) {
             match e.drag {
-                Some(Drag::Draw) => e.draw_to(c, m.shift, m.ctrl),
+                Some(Drag::Draw) => e.draw_to(c, m.shift, m.alt),
                 Some(Drag::Resize { .. }) => e.resize_to(c, m.shift),
                 _ => return,
             }

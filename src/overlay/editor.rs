@@ -310,7 +310,7 @@ impl Editor {
     ///
     /// With `straight` (Shift) a pen or highlighter stroke runs as a straight line from
     /// where it was when Shift went down; letting go goes on freehand from the line's end.
-    /// With `snap` (Ctrl) arrows, lines and that straight part keep to 45° steps.
+    /// With `snap` (Alt) arrows, lines and that straight part keep to 45° steps.
     pub fn draw_to(&mut self, p: P, straight: bool, snap: bool) {
         let Some(a) = &mut self.drawing else { return };
         match &a.shape {
@@ -652,7 +652,7 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_snaps_to_45_degrees() {
+    fn alt_snaps_to_45_degrees() {
         assert_eq!(snap_angle((0.0, 0.0), (100.0, 7.0)), (100.0, 0.0));
         assert_eq!(snap_angle((10.0, 10.0), (13.0, -90.0)), (10.0, -90.0));
         assert_eq!(snap_angle((0.0, 0.0), (-52.0, 48.0)), (-50.0, 50.0));
@@ -666,7 +666,7 @@ mod tests {
         e.pick(Mode::Draw(Tool::Pen));
         e.begin((10.0, 10.0), accent);
         e.draw_to((20.0, 30.0), false, false);
-        e.draw_to((61.0, 69.0), false, true); // Ctrl: straight and diagonal from (20, 30)
+        e.draw_to((61.0, 69.0), false, true); // Alt: straight and diagonal from (20, 30)
         match &e.drawing.as_ref().unwrap().shape {
             Shape::Pen { pts } => assert_eq!(pts.last(), Some(&(60.0, 70.0))),
             _ => unreachable!(),

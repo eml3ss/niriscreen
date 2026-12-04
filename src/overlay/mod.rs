@@ -412,6 +412,25 @@ impl App {
                 (!v.is_identity()).then_some((idx, v))
             }
         };
+        self.set_zoom(new);
+    }
+
+    /// Ctrl + mouse: moving the pointer from `from` to `to` (global, on screen) moves the
+    /// zoomed view along with it, scaled so that crossing the monitor once crosses the
+    /// whole zoomed picture (the pointer stops at the screen edge).
+    pub(crate) fn pan(&mut self, from: (f64, f64), to: (f64, f64)) {
+        let Some((idx, v)) = self.zoom else { return };
+        let o = self.output_rect(idx);
+        if !o.contains(to) {
+            return;
+        }
+        let k = v.z - 1.0;
+        let tx = (v.tx - (to.0 - from.0) * k).clamp(o.w - o.w * v.z, 0.0);
+        let ty = (v.ty - (to.1 - from.1) * k).clamp(o.h - o.h * v.z, 0.0);
+        self.set_zoom(Some((idx, View { tx, ty, ..v })));
+    }
+
+    fn set_zoom(&mut self, new: Option<(usize, View)>) {
         if new == self.zoom {
             return;
         }
@@ -426,7 +445,7 @@ impl App {
         if let Some(e) = &mut self.editor {
             let c = self.cursor;
             if let (Some(c), Some(editor::Drag::Draw)) = (c, e.drag) {
-                e.draw_to(c, self.mods.shift, self.mods.ctrl);
+                e.draw_to(c, self.mods.shift, self.mods.alt);
             }
         }
         self.redraw_all();

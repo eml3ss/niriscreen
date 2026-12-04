@@ -92,7 +92,8 @@ Drag: region · click a window: window · click empty space / Enter / F: whole s
 C: copy the colour under the cursor · M: magnifier · right click: drop the selection / quit · Esc: cancel.
 
 Zoom: Ctrl + wheel or Ctrl+= / Ctrl+- zoom the frozen picture in and out at the pointer (on the
-monitor under it, up to 32×, crisp pixels from 2×), Ctrl+0 goes back to 1:1. Selecting,
+monitor under it, up to 32×, crisp pixels from 2×), Ctrl+0 goes back to 1:1. Moving the mouse with Ctrl held pans the zoomed picture (one sweep
+across the monitor covers all of it). Selecting,
 drawing and the colour picker work on the zoomed picture; the toolbar stays its normal size.
 `capture.window_snap = false` (or the switch in the settings) turns off the window highlight;
 a click then captures the whole monitor.
@@ -121,8 +122,8 @@ click the active tool again) and select the region:
 |---|---|---|
 | Move shapes already drawn (dashed frame on hover) | V | — |
 | Resize shapes: drag from near a corner, the opposite one stays (Shift keeps proportions; text and step numbers grow with it) | Z | — |
-| Rectangle, Ellipse, Arrow, Line (hold Ctrl on arrows and lines for 45° steps) | R, E, A, L | stroke width |
-| Pen, Highlighter (hold Shift for a straight line, Ctrl for one in 45° steps) | P, H | width |
+| Rectangle, Ellipse, Arrow, Line (hold Alt on arrows and lines for 45° steps) | R, E, A, L | stroke width |
+| Pen, Highlighter (hold Shift for a straight line, Alt for one in 45° steps) | P, H | width |
 | Text (click, type, Enter) | T | font size |
 | Step numbers (1, 2, 3…) | N | circle size |
 | Blur, Pixelate | B, X | strength / block size |

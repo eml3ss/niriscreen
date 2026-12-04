@@ -196,29 +196,87 @@ pub const MAX_ZOOM: f64 = 32.0;
 impl Backdrop {
     pub fn new(shot: &OutputShot, w: u32, h: u32, theme: &Theme, view: View) -> Backdrop {
         let img = &shot.image;
-        let src = Pixmap::from_vec(img.data.clone(), IntSize::from_wh(img.width, img.height).unwrap()).unwrap();
         let bright = if (img.width, img.height) == (w, h) && view.is_identity() {
-            src
+            Pixmap::from_vec(img.data.clone(), IntSize::from_wh(w, h).unwrap()).unwrap()
         } else if !view.is_identity() {
-            // Zoomed: physical pixels → content → surface. From 2× up pixels stay crisp
-            // squares (for looking closely); below that a smooth resample.
-            let mut pm = Pixmap::new(w, h).unwrap();
-            let k = (view.z * w as f64 / img.width as f64) as f32;
-            let t = Transform::from_row(k, 0.0, 0.0, k, view.tx as f32, view.ty as f32);
-            let quality = if view.z >= 2.0 { FilterQuality::Nearest } else { FilterQuality::Bicubic };
-            pm.draw_pixmap(0, 0, src.as_ref(), &PixmapPaint { quality, ..Default::default() }, t, None);
-            pm
+            // Zoomed: rebuilt on every Ctrl+mouse pan step, so done by hand on all cores.
+            zoomed(img, w, h, view)
         } else {
             // Output scale ≠ 1: the overlay is drawn at logical size.
+            let src = Pixmap::from_vec(img.data.clone(), IntSize::from_wh(img.width, img.height).unwrap()).unwrap();
             let mut pm = Pixmap::new(w, h).unwrap();
             let t = Transform::from_scale(w as f32 / img.width as f32, h as f32 / img.height as f32);
             pm.draw_pixmap(0, 0, src.as_ref(), &PixmapPaint { quality: FilterQuality::Bicubic, ..Default::default() }, t, None);
             pm
         };
-        let mut dim = bright.clone();
-        dim.fill_rect(SkRect::from_xywh(0.0, 0.0, w as f32, h as f32).unwrap(), &paint(theme.dim), Transform::identity(), None);
+        let dim = dimmed(&bright, theme.dim);
         Backdrop { bright, dim }
     }
+}
+
+/// The shot as the zoomed view shows it on a `w`×`h` surface: from 2× up every pixel
+/// is a crisp square (for looking closely), below that a smooth (bilinear) resample.
+fn zoomed(img: &crate::capture::Image, w: u32, h: u32, view: View) -> Pixmap {
+    let (sw, sh) = (img.width as usize, img.height as usize);
+    // Surface pixel centre → physical source position.
+    let k = view.z * w as f64 / sw as f64;
+    let nearest = view.z >= 2.0;
+    // Per column / row: the two source pixels and the weight (0..=256) of the second.
+    let axis = |n: u32, t: f64, len: usize| -> Vec<(usize, usize, u32)> {
+        (0..n)
+            .map(|i| {
+                let p = (i as f64 + 0.5 - t) / k;
+                if nearest {
+                    let a = (p.floor().max(0.0) as usize).min(len - 1);
+                    (a, a, 0)
+                } else {
+                    let p = (p - 0.5).max(0.0);
+                    let a = (p.floor() as usize).min(len - 1);
+                    (a, (a + 1).min(len - 1), ((p - a as f64) * 256.0).round().min(256.0) as u32)
+                }
+            })
+            .collect()
+    };
+    let (cols, rows) = (axis(w, view.tx, sw), axis(h, view.ty, sh));
+    let mut pm = Pixmap::new(w, h).unwrap();
+    let stride = w as usize * 4;
+    let src = &img.data;
+    annotate::par_rows(pm.data_mut(), stride, h as usize, |y0, band| {
+        for (dy, out) in band.chunks_exact_mut(stride).enumerate() {
+            let (r0, r1, fy) = rows[y0 + dy];
+            let (a, b) = (&src[r0 * sw * 4..][..sw * 4], &src[r1 * sw * 4..][..sw * 4]);
+            for (px, &(c0, c1, fx)) in out.chunks_exact_mut(4).zip(&cols) {
+                if nearest {
+                    px.copy_from_slice(&a[c0 * 4..][..4]);
+                    continue;
+                }
+                for ch in 0..4 {
+                    let top = a[c0 * 4 + ch] as u32 * (256 - fx) + a[c1 * 4 + ch] as u32 * fx;
+                    let bottom = b[c0 * 4 + ch] as u32 * (256 - fx) + b[c1 * 4 + ch] as u32 * fx;
+                    px[ch] = ((top * (256 - fy) + bottom * fy + (1 << 15)) >> 16) as u8;
+                }
+            }
+        }
+    });
+    pm
+}
+
+/// `bright` under a layer of colour `c` (pixels are BGRA, premultiplied).
+fn dimmed(bright: &Pixmap, c: Color) -> Pixmap {
+    let mut out = bright.clone();
+    let a = c.a as u32;
+    let over = [c.b, c.g, c.r, c.a].map(|v| (v as u32 * a + 127) / 255);
+    let keep = 255 - a;
+    let stride = bright.width() as usize * 4;
+    let h = bright.height() as usize;
+    annotate::par_rows(out.data_mut(), stride, h, |_, band| {
+        for px in band.chunks_exact_mut(4) {
+            for ch in 0..4 {
+                px[ch] = (over[ch] + (px[ch] as u32 * keep + 127) / 255) as u8;
+            }
+        }
+    });
+    out
 }
 
 /// Everything that varies per frame.
@@ -1084,8 +1142,8 @@ fn magnifier(s: &Scene, tg: &mut Target, cx: f64, cy: f64, sx: f64, sy: f64) {
 
 pub fn hints() -> &'static str {
     crate::tr!(
-        "Тяни — область   ·   Клик — окно / экран   ·   Enter — весь экран   ·   C — цвет   ·   M — лупа   ·   Ctrl+колесо — масштаб   ·   Esc — отмена",
-        "Drag: region   ·   Click: window / screen   ·   Enter: full screen   ·   C: colour   ·   M: magnifier   ·   Ctrl+wheel: zoom   ·   Esc: cancel"
+        "Тяни — область   ·   Клик — окно / экран   ·   Enter — весь экран   ·   C — цвет   ·   M — лупа   ·   Ctrl+колесо — масштаб, Ctrl+мышь — сдвиг   ·   Esc — отмена",
+        "Drag: region   ·   Click: window / screen   ·   Enter: full screen   ·   C: colour   ·   M: magnifier   ·   Ctrl+wheel: zoom, Ctrl+mouse: pan   ·   Esc: cancel"
     )
 }
 
