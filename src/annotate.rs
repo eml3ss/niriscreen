@@ -532,6 +532,59 @@ pub fn paint(a: &Annotation, cv: &mut Canvas, text: &Text, source: &Pixmap, fx: 
     }
 }
 
+/// Blur or pixelate of `a` (content coordinates) on a canvas that shows the content
+/// zoomed (screen = content × `z` + `t`). The effect comes from the unzoomed `source`,
+/// exactly as at 1:1, and every screen pixel takes the patch pixel it covers: the
+/// patch stays cached while the view zooms and pans. False for other shapes.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_fx_zoomed(a: &Annotation, pm: &mut PixmapMut, ox: i32, oy: i32, source: &Pixmap, fx: &FxCache, z: f64, t: (f64, f64)) -> bool {
+    let (Shape::Blur { a: p, b } | Shape::Pixelate { a: p, b }) = &a.shape else { return false };
+    let pixelate = matches!(a.shape, Shape::Pixelate { .. });
+    let (sw, sh) = (source.width() as i32, source.height() as i32);
+    let x0 = (p.0.min(b.0).round() as i32).clamp(0, sw);
+    let y0 = (p.1.min(b.1).round() as i32).clamp(0, sh);
+    let x1 = (p.0.max(b.0).round() as i32).clamp(0, sw);
+    let y1 = (p.1.max(b.1).round() as i32).clamp(0, sh);
+    if x1 <= x0 || y1 <= y0 {
+        return true;
+    }
+    let strength = (a.size.round() as i32).max(2);
+    let k = if pixelate {
+        FxKey::new(source, [x0, y0, x1 - x0, y1 - y0], strength, true)
+    } else {
+        FxKey::new(source, [0, 0, sw, sh], strength, false)
+    };
+    let patch = fx.get(k, || if pixelate { pixelated(source, k) } else { blurred(source, k) });
+    // Patch pixel offset (in bytes) of the content pixel at column x / row y.
+    let (bl, cols) = (patch.block.max(1), (k.w + patch.block.max(1) - 1) / patch.block.max(1));
+    let col = |x: i32| if bl > 1 { (x - k.x) / bl } else { x - k.x };
+    let row = |y: i32| if bl > 1 { (y - k.y) / bl * cols } else { (y - k.y) * k.w };
+    // Screen pixels whose centre falls in the content rect.
+    let content = |s: i32, o: i32, t: f64| ((s + o) as f64 + 0.5 - t) / z;
+    let (tw, th) = (pm.width() as i32, pm.height() as i32);
+    let xs: Vec<(i32, usize)> = ((x0 as f64 * z + t.0).floor() as i32 - ox..(x1 as f64 * z + t.0).ceil() as i32 - ox)
+        .filter(|&x| (0..tw).contains(&x))
+        .filter_map(|x| {
+            let c = content(x, ox, t.0).floor() as i32;
+            (x0..x1).contains(&c).then_some((x, col(c) as usize))
+        })
+        .collect();
+    let data = pm.data_mut();
+    for y in ((y0 as f64 * z + t.1).floor() as i32 - oy..(y1 as f64 * z + t.1).ceil() as i32 - oy).filter(|&y| (0..th).contains(&y)) {
+        let c = content(y, oy, t.1).floor() as i32;
+        if !(y0..y1).contains(&c) {
+            continue;
+        }
+        let r = row(c) as usize;
+        let line = (y * tw) as usize * 4;
+        for &(x, cx) in &xs {
+            let s = (r + cx) * 4;
+            data[line + x as usize * 4..][..4].copy_from_slice(&patch.data[s..s + 4]);
+        }
+    }
+    true
+}
+
 /// Step number size relative to the circle's radius.
 const STEP_TEXT: f32 = 1.3;
 

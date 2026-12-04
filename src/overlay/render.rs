@@ -142,10 +142,15 @@ pub fn normalize(rects: &[IRect], w: u32, h: u32) -> Vec<IRect> {
     out
 }
 
-/// Static per-output layers, rebuilt only when the theme changes.
+/// Static per-output layers: the picture as the view shows it, plain and dimmed.
 pub struct Backdrop {
+    /// The unzoomed picture at the surface's size. Never changes, so blur and pixelate
+    /// patches computed from it stay cached while the view zooms and pans.
+    pub content: Pixmap,
     pub bright: Pixmap,
     pub dim: Pixmap,
+    view: View,
+    dim_lut: [[u8; 256]; 4],
 }
 
 /// Zoom of one output's picture: a content point `p` (output-local logical
@@ -196,11 +201,8 @@ pub const MAX_ZOOM: f64 = 32.0;
 impl Backdrop {
     pub fn new(shot: &OutputShot, w: u32, h: u32, theme: &Theme, view: View) -> Backdrop {
         let img = &shot.image;
-        let bright = if (img.width, img.height) == (w, h) && view.is_identity() {
+        let content = if (img.width, img.height) == (w, h) {
             Pixmap::from_vec(img.data.clone(), IntSize::from_wh(w, h).unwrap()).unwrap()
-        } else if !view.is_identity() {
-            // Zoomed: rebuilt on every Ctrl+drag pan step, so done by hand on all cores.
-            zoomed(img, w, h, view)
         } else {
             // Output scale ≠ 1: the overlay is drawn at logical size.
             let src = Pixmap::from_vec(img.data.clone(), IntSize::from_wh(img.width, img.height).unwrap()).unwrap();
@@ -209,75 +211,126 @@ impl Backdrop {
             pm.draw_pixmap(0, 0, src.as_ref(), &PixmapPaint { quality: FilterQuality::Bicubic, ..Default::default() }, t, None);
             pm
         };
-        let dim = dimmed(&bright, theme.dim);
-        Backdrop { bright, dim }
+        let mut b = Backdrop {
+            bright: content.clone(),
+            dim: content.clone(),
+            content,
+            // Not a real view: the first set_view below always fills the layers.
+            view: View { z: 0.0, tx: 0.0, ty: 0.0 },
+            dim_lut: dim_lut(theme.dim),
+        };
+        b.set_view(shot, view);
+        b
+    }
+
+    /// Redraws the layers for another view, in place (every Ctrl+drag pan step and every
+    /// zoom step lands here, so it reuses the buffers and runs on all cores).
+    /// False if the view is the same (nothing redrawn).
+    pub fn set_view(&mut self, shot: &OutputShot, view: View) -> bool {
+        if view == self.view {
+            return false;
+        }
+        self.view = view;
+        let (w, h) = (self.bright.width(), self.bright.height());
+        let lut = &self.dim_lut;
+        let stride = w as usize * 4;
+        if view.is_identity() {
+            let src = self.content.data();
+            par_rows2(self.bright.data_mut(), self.dim.data_mut(), stride, h as usize, |y0, bright, dim| {
+                let n = bright.len();
+                bright.copy_from_slice(&src[y0 * stride..][..n]);
+                for (d, s) in dim.chunks_exact_mut(4).zip(bright.chunks_exact(4)) {
+                    d.copy_from_slice(&[lut[0][s[0] as usize], lut[1][s[1] as usize], lut[2][s[2] as usize], lut[3][s[3] as usize]]);
+                }
+            });
+            return true;
+        }
+        // Zoomed: physical pixels → content → surface. From 2× up every pixel is a crisp
+        // square (for looking closely), below that a smooth (bilinear) resample.
+        let img = &shot.image;
+        let (sw, sh) = (img.width as usize, img.height as usize);
+        let k = view.z * w as f64 / sw as f64;
+        let nearest = view.z >= 2.0;
+        // Per column / row: the two source pixels and the weight (0..=256) of the second.
+        let axis = |n: u32, t: f64, len: usize| -> Vec<(usize, usize, u32)> {
+            (0..n)
+                .map(|i| {
+                    let p = (i as f64 + 0.5 - t) / k;
+                    if nearest {
+                        let a = (p.floor().max(0.0) as usize).min(len - 1);
+                        (a, a, 0)
+                    } else {
+                        let p = (p - 0.5).max(0.0);
+                        let a = (p.floor() as usize).min(len - 1);
+                        (a, (a + 1).min(len - 1), ((p - a as f64) * 256.0).round().min(256.0) as u32)
+                    }
+                })
+                .collect()
+        };
+        let (cols, rows) = (axis(w, view.tx, sw), axis(h, view.ty, sh));
+        let src = &img.data;
+        par_rows2(self.bright.data_mut(), self.dim.data_mut(), stride, h as usize, |y0, bright, dim| {
+            let px4 = |row: usize, c: usize| u32::from_le_bytes(src[(row * sw + c) * 4..][..4].try_into().unwrap());
+            // Source rows resampled across the surface's columns, kept while the next
+            // surface rows still read them (two at a time for bilinear).
+            let hrow = |r: usize, out: &mut Vec<u32>| {
+                out.clear();
+                out.extend(cols.iter().map(|&(c0, c1, fx)| if nearest { px4(r, c0) } else { lerp4(px4(r, c0), px4(r, c1), fx) }));
+            };
+            let (mut top, mut bottom) = ((usize::MAX, Vec::with_capacity(w as usize)), (usize::MAX, Vec::with_capacity(w as usize)));
+            let lines = bright.chunks_exact_mut(stride).zip(dim.chunks_exact_mut(stride));
+            for (dy, (out, out_dim)) in lines.enumerate() {
+                let (r0, r1, fy) = rows[y0 + dy];
+                if top.0 != r0 {
+                    if bottom.0 == r0 {
+                        std::mem::swap(&mut top, &mut bottom);
+                    } else {
+                        hrow(r0, &mut top.1);
+                        top.0 = r0;
+                    }
+                }
+                if !nearest && bottom.0 != r1 {
+                    hrow(r1, &mut bottom.1);
+                    bottom.0 = r1;
+                }
+                for (i, (px, pd)) in out.chunks_exact_mut(4).zip(out_dim.chunks_exact_mut(4)).enumerate() {
+                    let v = if nearest || fy == 0 { top.1[i] } else { lerp4(top.1[i], bottom.1[i], fy) }.to_le_bytes();
+                    px.copy_from_slice(&v);
+                    pd.copy_from_slice(&[lut[0][v[0] as usize], lut[1][v[1] as usize], lut[2][v[2] as usize], lut[3][v[3] as usize]]);
+                }
+            }
+        });
+        true
     }
 }
 
-/// The shot as the zoomed view shows it on a `w`×`h` surface: from 2× up every pixel
-/// is a crisp square (for looking closely), below that a smooth (bilinear) resample.
-fn zoomed(img: &crate::capture::Image, w: u32, h: u32, view: View) -> Pixmap {
-    let (sw, sh) = (img.width as usize, img.height as usize);
-    // Surface pixel centre → physical source position.
-    let k = view.z * w as f64 / sw as f64;
-    let nearest = view.z >= 2.0;
-    // Per column / row: the two source pixels and the weight (0..=256) of the second.
-    let axis = |n: u32, t: f64, len: usize| -> Vec<(usize, usize, u32)> {
-        (0..n)
-            .map(|i| {
-                let p = (i as f64 + 0.5 - t) / k;
-                if nearest {
-                    let a = (p.floor().max(0.0) as usize).min(len - 1);
-                    (a, a, 0)
-                } else {
-                    let p = (p - 0.5).max(0.0);
-                    let a = (p.floor() as usize).min(len - 1);
-                    (a, (a + 1).min(len - 1), ((p - a as f64) * 256.0).round().min(256.0) as u32)
-                }
-            })
-            .collect()
-    };
-    let (cols, rows) = (axis(w, view.tx, sw), axis(h, view.ty, sh));
-    let mut pm = Pixmap::new(w, h).unwrap();
-    let stride = w as usize * 4;
-    let src = &img.data;
-    annotate::par_rows(pm.data_mut(), stride, h as usize, |y0, band| {
-        for (dy, out) in band.chunks_exact_mut(stride).enumerate() {
-            let (r0, r1, fy) = rows[y0 + dy];
-            let (a, b) = (&src[r0 * sw * 4..][..sw * 4], &src[r1 * sw * 4..][..sw * 4]);
-            for (px, &(c0, c1, fx)) in out.chunks_exact_mut(4).zip(&cols) {
-                if nearest {
-                    px.copy_from_slice(&a[c0 * 4..][..4]);
-                    continue;
-                }
-                for ch in 0..4 {
-                    let top = a[c0 * 4 + ch] as u32 * (256 - fx) + a[c1 * 4 + ch] as u32 * fx;
-                    let bottom = b[c0 * 4 + ch] as u32 * (256 - fx) + b[c1 * 4 + ch] as u32 * fx;
-                    px[ch] = ((top * (256 - fy) + bottom * fy + (1 << 15)) >> 16) as u8;
-                }
-            }
-        }
-    });
-    pm
+/// `p + (q - p) × w / 256` on all four 8-bit channels of a pixel (w in 0..=256).
+#[inline]
+fn lerp4(p: u32, q: u32, w: u32) -> u32 {
+    const M: u32 = 0x00ff_00ff;
+    let lane = |p: u32, q: u32| ((p * (256 - w) + q * w + 0x0080_0080) >> 8) & M;
+    lane(p & M, q & M) | (lane((p >> 8) & M, (q >> 8) & M) << 8)
 }
 
-/// `bright` under a layer of colour `c` (pixels are BGRA, premultiplied).
-fn dimmed(bright: &Pixmap, c: Color) -> Pixmap {
-    let mut out = bright.clone();
+/// Per channel (BGRA, premultiplied): a pixel value under a layer of colour `c`.
+fn dim_lut(c: Color) -> [[u8; 256]; 4] {
     let a = c.a as u32;
     // Premultiplied colour; its alpha stays `a` (the result is opaque over an opaque shot).
     let over = [(c.b as u32 * a + 127) / 255, (c.g as u32 * a + 127) / 255, (c.r as u32 * a + 127) / 255, a];
-    let keep = 255 - a;
-    let stride = bright.width() as usize * 4;
-    let h = bright.height() as usize;
-    annotate::par_rows(out.data_mut(), stride, h, |_, band| {
-        for px in band.chunks_exact_mut(4) {
-            for ch in 0..4 {
-                px[ch] = (over[ch] + (px[ch] as u32 * keep + 127) / 255) as u8;
-            }
+    std::array::from_fn(|ch| std::array::from_fn(|v| (over[ch] + (v as u32 * (255 - a) + 127) / 255) as u8))
+}
+
+/// Runs `f(first_row, a_rows, b_rows)` over matching bands of two same-sized images on
+/// all cores.
+fn par_rows2(a: &mut [u8], b: &mut [u8], stride: usize, rows: usize, f: impl Fn(usize, &mut [u8], &mut [u8]) + Sync) {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16);
+    let per = rows.div_ceil(threads).max(1);
+    std::thread::scope(|s| {
+        for (i, (ba, bb)) in a[..rows * stride].chunks_mut(per * stride).zip(b[..rows * stride].chunks_mut(per * stride)).enumerate() {
+            let f = &f;
+            s.spawn(move || f(i * per, ba, bb));
         }
     });
-    out
 }
 
 /// Everything that varies per frame.
@@ -490,6 +543,8 @@ pub fn bounds(s: &Scene, item: &Item) -> IRect {
             let m = magnifier_layout(s, *cx, *cy, *sx, *sy);
             IRect::around(m.bounds, t.border_width.max(1.0) as f64 + 2.0)
         }
+        // Zoomed blur / pixelate snap to whole content pixels: up to one zoomed pixel more.
+        Item::Annot(a) if matches!(a.shape, annotate::Shape::Blur { .. } | annotate::Shape::Pixelate { .. }) => IRect::around(a.bounds(s.text), 1.0 + s.view.z.ceil()),
         Item::Annot(a) => IRect::around(a.bounds(s.text), 1.0),
         Item::Caret { x, y, h, .. } => IRect::around(Rect::new(*x as f64, *y as f64, 2.0, *h as f64), 1.0),
         Item::Outline { r, .. } => IRect::around(*r, 6.0),
@@ -618,6 +673,16 @@ fn copy_rect(src: &Pixmap, tg: &mut Target, area: IRect) {
     let n = tr.w as usize * 4;
     let src = src.data();
     let dst = tg.pm.data_mut();
+    if tr.w as usize == tw && tw == sw && tr.h > 256 {
+        // Whole rows (a full repaint): one block, copied on all cores.
+        let (d0, s0) = (tr.y as usize * tw * 4, sy * sw * 4);
+        let len = tr.h as usize * tw * 4;
+        let stride = tw * 4;
+        annotate::par_rows(&mut dst[d0..d0 + len], stride, tr.h as usize, |y, band| {
+            band.copy_from_slice(&src[s0 + y * stride..][..band.len()]);
+        });
+        return;
+    }
     for row in 0..tr.h as usize {
         let s0 = ((sy + row) * sw + sx) * 4;
         let d0 = ((tr.y as usize + row) * tw + tr.x as usize) * 4;
@@ -667,8 +732,16 @@ fn paint_item(s: &Scene, item: &Item, tg: &mut Target, region: IRect) {
         Item::Magnifier { cx, cy, sx, sy } => magnifier(s, tg, *cx, *cy, *sx, *sy),
         Item::Annot(a) => {
             let (ox, oy) = (tg.ox, tg.oy);
+            let v = s.view;
+            if !v.is_identity() {
+                // Blur / pixelate come from the unzoomed picture, cached while panning.
+                let a = a.zoomed(1.0 / v.z, -v.tx / v.z, -v.ty / v.z);
+                if annotate::paint_fx_zoomed(&a, &mut tg.pm, ox, oy, &s.backdrop.content, s.fx, v.z, (v.tx, v.ty)) {
+                    return;
+                }
+            }
             let mut cv = annotate::Canvas { pm: &mut tg.pm, scale: 1.0, ox, oy };
-            annotate::paint(a, &mut cv, s.text, &s.backdrop.bright, s.fx);
+            annotate::paint(a, &mut cv, s.text, &s.backdrop.content, s.fx);
         }
         Item::Caret { x, y, h, color } => tg.fill_rect(tg.rect(*x, *y, 1.5, *h), &paint(*color)),
         Item::Outline { r, handles } => {
@@ -1759,5 +1832,81 @@ mod tests {
         let sel = its.iter().find_map(|i| if let Item::Selection(r) = i { Some(*r) } else { None }).unwrap();
         assert!((sel.w - 80.3 * 2.5).abs() < 1e-6);
         assert!(its.iter().any(|i| matches!(i, Item::Label { text, .. } if text == "80 × 71")));
+    }
+
+    #[test]
+    fn zoomed_effects_repaint_and_match_one_to_one() {
+        use crate::annotate::Shape;
+        use crate::overlay::editor::{Editor, PALETTE};
+        let shot = shot();
+        let theme = Theme::default();
+        let text = Text::load("sans-serif").unwrap();
+        let fx = FxCache::default();
+        let ed = Editor::new(Rect::new(0.0, 0.0, 1920.0, 1080.0));
+        let red = Color::rgb(255, 0, 0);
+        let fxs = |grow: f64| {
+            vec![
+                Annotation { shape: Shape::Blur { a: (600.0, 300.0), b: (700.4 + grow, 380.6 + grow) }, color: red, size: 8.0 },
+                Annotation { shape: Shape::Pixelate { a: (720.2, 330.0), b: (790.0 + grow, 420.0) }, color: red, size: 10.0 },
+            ]
+        };
+        for z in [1.5, 2.5, 7.0] {
+            let view = View::IDENTITY.zoomed_at((700.0, 400.0), z, 1920.0, 1080.0);
+            let flat = Backdrop::new(&shot, 1920, 1080, &theme, View::IDENTITY);
+            // Built 1:1, then redrawn in place for the zoom (as when zooming in).
+            let mut backdrop = Backdrop::new(&shot, 1920, 1080, &theme, View::IDENTITY);
+            backdrop.set_view(&shot, view);
+            macro_rules! scene { ($b:expr, $view:expr, $grow:expr) => { Scene {
+                theme: &theme,
+                text: &text,
+                backdrop: $b,
+                shot: &shot,
+                cursor: None,
+                selection: None,
+                hover: None,
+                label_area: Rect::new(0.0, 0.0, 1920.0, 1080.0),
+                magnifier: false,
+                edit: Some(EditView {
+                    annotations: fxs($grow),
+                    typing: None,
+                    toolbar: ToolbarView {
+                        tb: ed.toolbar(),
+                        hover: None,
+                        mode: ed.mode,
+                        swatch: ed.swatch,
+                        swatches: std::iter::once(theme.accent).chain(PALETTE).collect(),
+                        can_undo: false,
+                        can_redo: false,
+                        cursor: None,
+                    },
+                    hint: None,
+                    outline: None,
+                }),
+                fx: &fx,
+                view: $view,
+            } } }
+            let one = scene!(&flat, View::IDENTITY, 0.0);
+            let one_px = full(&one, &items(&one));
+            let frames: Vec<Scene> = [0.0, 3.7, 9.2, 4.1].iter().map(|&g| scene!(&backdrop, view, g)).collect();
+            let first = items(&frames[0]);
+            let mut pm = full(&frames[0], &first);
+            // Every screen pixel inside an effect shows the 1:1 pixel it covers.
+            for (sx, sy) in [view.point((690.0, 375.0)), view.point((725.0, 405.0)), view.point((699.6, 379.7))] {
+                let c = view.inv((sx.floor() + 0.5, sy.floor() + 0.5));
+                let (cx, cy) = (c.0.floor() as usize, c.1.floor() as usize);
+                let (x, y) = (sx.floor() as usize, sy.floor() as usize);
+                assert_eq!(&pm.data()[(y * 1920 + x) * 4..][..4], &one_px.data()[(cy * 1920 + cx) * 4..][..4], "zoom {z} at {cx},{cy}");
+            }
+            let mut prev = first;
+            for s in &frames[1..] {
+                let cur = items(s);
+                let prev_b: Vec<IRect> = prev.iter().map(|i| bounds(s, i)).collect();
+                for r in normalize(&damage(s, &prev, &prev_b, &cur), 1920, 1080) {
+                    repaint(s, &cur, r, pm.data_mut(), 1920, 1080);
+                }
+                assert!(pm.data() == full(s, &cur).data(), "zoom {z}: partial repaint differs");
+                prev = cur;
+            }
+        }
     }
 }

@@ -432,12 +432,8 @@ impl App {
         if new == self.zoom {
             return;
         }
-        // The outputs whose zoom changes get a backdrop for the new view.
-        for i in [self.zoom.map(|z| z.0), new.map(|z| z.0)].into_iter().flatten() {
-            self.surfaces[i].backdrop = None;
-        }
+        // draw() brings each backdrop to its output's new view.
         self.zoom = new;
-        self.fx = FxCache::default(); // blur and pixelate patches are cut from the backdrop
         // The pointer now points at another part of the picture.
         self.cursor = self.screen_cursor.map(|g| self.to_content(g)).or(self.cursor);
         if let Some(e) = &mut self.editor {
@@ -527,7 +523,13 @@ impl App {
         // Taken out for the duration of the frame, so the scene can borrow it while the
         // surface state is updated.
         let backdrop = match self.surfaces[idx].backdrop.take() {
-            Some(b) => b,
+            Some(mut b) => {
+                // Zoomed or panned since the last frame: redraw it in place, repaint all.
+                if b.set_view(&self.shot.outputs[self.surfaces[idx].shot], self.view(idx)) {
+                    self.surfaces[idx].invalidate();
+                }
+                b
+            }
             None => {
                 self.surfaces[idx].invalidate();
                 Backdrop::new(&self.shot.outputs[self.surfaces[idx].shot], w, h, &self.theme, self.view(idx))
