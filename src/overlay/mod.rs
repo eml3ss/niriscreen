@@ -685,14 +685,15 @@ impl App {
             },
             hint,
             outline: match (e.mode, e.drag) {
-                (_, Some(Drag::Shape { idx, .. })) => Some(idx),
-                (_, Some(Drag::Resize { idx, .. })) => Some(idx),
-                (Mode::Move | Mode::Resize, _) => e.hover_shape,
+                (_, Some(Drag::Shape { idx, .. })) => e.annotations.get(idx),
+                (_, Some(Drag::Resize { idx, .. })) => e.annotations.get(idx),
+                // A cut being dragged out shows its outline (the piece hasn't moved yet).
+                (Mode::Draw(crate::annotate::Tool::Cut), Some(Drag::Draw)) => e.drawing.as_ref(),
+                (Mode::Move | Mode::Resize | Mode::Draw(crate::annotate::Tool::Cut), _) => e.hover_shape.and_then(|i| e.annotations.get(i)),
                 _ => None,
             }
-            .and_then(|i| e.annotations.get(i))
             .map(|a| {
-                let b = a.bounds(&self.text);
+                let b = a.grab_rect(&self.text);
                 Rect::new(b.x + dx - 3.0, b.y + dy - 3.0, b.w + 6.0, b.h + 6.0)
             }),
         })

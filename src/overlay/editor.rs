@@ -369,8 +369,16 @@ impl Editor {
     /// Topmost shape under `p` (its painted area, a few pixels of slack).
     pub fn shape_at(&self, p: P, text: &Text) -> Option<usize> {
         self.annotations.iter().rposition(|a| {
-            let b = a.bounds(text);
+            let b = a.grab_rect(text);
             Rect::new(b.x - 3.0, b.y - 3.0, b.w + 6.0, b.h + 6.0).contains(p)
+        })
+    }
+
+    /// Topmost cut whose moved piece is under `p`.
+    pub fn cut_at(&self, p: P) -> Option<usize> {
+        self.annotations.iter().rposition(|a| match a.shape {
+            Shape::Cut { a: s, b, d } => Rect::from_points((s.0 + d.0, s.1 + d.1), (b.0 + d.0, b.1 + d.1)).contains(p),
+            _ => false,
         })
     }
 
@@ -383,7 +391,11 @@ impl Editor {
     pub fn move_to(&mut self, p: P) {
         if let Some(Drag::Shape { idx, last, .. }) = self.drag {
             if let Some(a) = self.annotations.get_mut(idx) {
-                *a = a.translated(p.0 - last.0, p.1 - last.1);
+                match &mut a.shape {
+                    // Moving a cut moves the piece; the hole stays where it was cut.
+                    Shape::Cut { d, .. } => *d = (d.0 + p.0 - last.0, d.1 + p.1 - last.1),
+                    _ => *a = a.translated(p.0 - last.0, p.1 - last.1),
+                }
             }
             self.drag = Some(Drag::Shape { idx, last: p, moved: true });
         }
@@ -402,6 +414,9 @@ impl Editor {
     pub fn begin_resize(&mut self, idx: usize, p: P, text: &Text) {
         self.commit_text();
         let Some(a) = self.annotations.get(idx) else { return };
+        if matches!(a.shape, Shape::Cut { .. }) {
+            return; // a cut piece keeps the picture's pixels 1:1
+        }
         let f = a.frame(text);
         let (left, top) = (p.0 < f.x + f.w / 2.0, p.1 < f.y + f.h / 2.0);
         let corner = (if left { f.x } else { f.x + f.w }, if top { f.y } else { f.y + f.h });
@@ -649,6 +664,28 @@ mod tests {
         assert_eq!(e.size_label(), None);
         e.adjust_size(3.0);
         assert_eq!(e.size(Tool::Eraser), Tool::Eraser.default_size());
+    }
+
+    #[test]
+    fn a_cut_piece_moves_while_its_hole_stays() {
+        let text = Text::load("sans-serif").unwrap();
+        let mut e = Editor::new(Rect::new(0.0, 0.0, 1920.0, 1080.0));
+        e.pick(Mode::Draw(Tool::Cut));
+        e.begin((100.0, 100.0), Color::rgb(0, 0, 0));
+        e.draw_to((200.0, 150.0), false, false);
+        e.end_draw();
+        assert_eq!(e.cut_at((150.0, 120.0)), Some(0));
+        e.begin_move(0, (150.0, 120.0));
+        e.move_to((450.0, 420.0));
+        e.end_move();
+        assert_eq!(e.annotations[0].shape, Shape::Cut { a: (100.0, 100.0), b: (200.0, 150.0), d: (300.0, 300.0) });
+        // Grabbed by the piece, not by the hole; resizing leaves it alone.
+        assert_eq!(e.cut_at((150.0, 120.0)), None);
+        assert_eq!(e.shape_at((450.0, 420.0), &text), Some(0));
+        e.begin_resize(0, (500.0, 450.0), &text);
+        assert!(e.drag.is_none());
+        e.undo();
+        assert_eq!(e.annotations[0].shape, Shape::Cut { a: (100.0, 100.0), b: (200.0, 150.0), d: (0.0, 0.0) });
     }
 
     #[test]

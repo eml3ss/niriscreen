@@ -544,7 +544,7 @@ pub fn bounds(s: &Scene, item: &Item) -> IRect {
             IRect::around(m.bounds, t.border_width.max(1.0) as f64 + 2.0)
         }
         // Zoomed blur / pixelate snap to whole content pixels: up to one zoomed pixel more.
-        Item::Annot(a) if matches!(a.shape, annotate::Shape::Blur { .. } | annotate::Shape::Pixelate { .. }) => IRect::around(a.bounds(s.text), 1.0 + s.view.z.ceil()),
+        Item::Annot(a) if matches!(a.shape, annotate::Shape::Blur { .. } | annotate::Shape::Pixelate { .. } | annotate::Shape::Cut { .. }) => IRect::around(a.bounds(s.text), 1.0 + s.view.z.ceil()),
         Item::Annot(a) => IRect::around(a.bounds(s.text), 1.0),
         Item::Caret { x, y, h, .. } => IRect::around(Rect::new(*x as f64, *y as f64, 2.0, *h as f64), 1.0),
         Item::Outline { r, .. } => IRect::around(*r, 6.0),
@@ -858,6 +858,12 @@ fn icon(tg: &mut Target, hit: Hit, cx: f32, cy: f32, c: Color) {
             tg.fill_path(head.finish(), &p);
         }
         Hit::Tool(Tool::Line) => tg.stroke_path(seg(&[(-7.0, 7.0), (7.0, -7.0)]), &p, &line),
+        Hit::Tool(Tool::Cut) => {
+            // A dashed hole and the piece moved out of it.
+            let dash = Stroke { width: 1.5, dash: tiny_skia::StrokeDash::new(vec![2.5, 2.0], 0.0), ..Default::default() };
+            tg.stroke_path(rounded(cx - 8.5, cy - 8.5, 10.0, 10.0, 1.0), &p, &dash);
+            tg.fill_path(rounded(cx - 2.0, cy - 2.0, 10.5, 10.5, 1.5), &p);
+        }
         Hit::Tool(Tool::Ruler) => {
             // A ruler with marks along its top edge.
             tg.stroke_path(rounded(cx - 9.0, cy - 4.5, 18.0, 9.0, 1.5), &p, &line);
@@ -1458,6 +1464,16 @@ mod tests {
             Box::new(|s| s.ed.draw_to((900.6, 820.2), false, false)),
             Box::new(|s| s.ed.draw_to((900.6, 820.2), false, true)),
             Box::new(|s| s.ed.end_draw()),
+            // Cut and move: dragged out (outline only), then its piece dragged away.
+            Box::new(|s| s.ed.pick(Mode::Draw(Tool::Cut))),
+            Box::new(move |s| s.ed.begin((1200.0, 500.0), accent)),
+            Box::new(|s| s.ed.draw_to((1300.5, 560.25), false, false)),
+            Box::new(|s| s.ed.end_draw()),
+            Box::new(|s| s.ed.hover_shape = s.ed.cut_at((1250.0, 530.0))),
+            Box::new(|s| s.ed.begin_move(s.ed.annotations.len() - 1, (1250.0, 530.0))),
+            Box::new(|s| s.ed.move_to((1290.5, 580.25))),
+            Box::new(|s| s.ed.move_to((1500.0, 700.0))),
+            Box::new(|s| s.ed.end_move()),
             Box::new(|s| s.ed.pick(Mode::Resize)),
             Box::new(|s| s.ed.hover_shape = Some(0)), // dashed outline with corner handles
             Box::new(|s| s.ed.begin_resize(0, (600.0, 410.0), &text)),
@@ -1529,6 +1545,16 @@ mod tests {
         ed.begin((300.0, 500.0), PALETTE[1]);
         ed.draw_to((560.0, 640.0), false, false);
         ed.end_draw();
+        ed.pick(Mode::Draw(Tool::Cut));
+        ed.begin((700.0, 300.0), Color::rgb(30, 30, 46));
+        ed.draw_to((900.0, 380.0), false, false);
+        ed.end_draw();
+        let cut = ed.annotations.len() - 1;
+        ed.annotations[cut].color = Color::rgb(24, 24, 24); // the overlay samples it under the click
+        ed.begin_move(cut, (800.0, 340.0));
+        ed.move_to((900.0, 440.0));
+        ed.end_move();
+        ed.hover_shape = Some(cut);
         ed.pick(Mode::Resize);
         ed.hover = Some(Hit::Tool(Tool::Eraser));
         let outline = ed.annotations.first().map(|a| {
@@ -1858,6 +1884,7 @@ mod tests {
             vec![
                 Annotation { shape: Shape::Blur { a: (600.0, 300.0), b: (700.4 + grow, 380.6 + grow) }, color: red, size: 8.0 },
                 Annotation { shape: Shape::Pixelate { a: (720.2, 330.0), b: (790.0 + grow, 420.0) }, color: red, size: 10.0 },
+                Annotation { shape: Shape::Cut { a: (640.0, 385.0), b: (690.0, 398.0), d: (60.0 + grow, 12.0) }, color: red, size: 0.0 },
             ]
         };
         for z in [1.5, 2.5, 7.0] {
@@ -1901,7 +1928,7 @@ mod tests {
             let first = items(&frames[0]);
             let mut pm = full(&frames[0], &first);
             // Every screen pixel inside an effect shows the 1:1 pixel it covers.
-            for (sx, sy) in [view.point((690.0, 375.0)), view.point((725.0, 405.0)), view.point((699.6, 379.7))] {
+            for (sx, sy) in [view.point((690.0, 375.0)), view.point((725.0, 405.0)), view.point((699.6, 379.7)), view.point((650.5, 386.5)), view.point((710.5, 399.5))] {
                 let c = view.inv((sx.floor() + 0.5, sy.floor() + 0.5));
                 let (cx, cy) = (c.0.floor() as usize, c.1.floor() as usize);
                 let (x, y) = (sx.floor() as usize, sy.floor() as usize);

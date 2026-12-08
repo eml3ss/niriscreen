@@ -138,7 +138,13 @@ impl App {
                     None => {
                         e.hover = if selecting { None } else { e.hit(&tb, g) };
                         let shapes = matches!(e.mode, Mode::Move | Mode::Resize) && e.hover.is_none();
-                        e.hover_shape = if shapes { e.shape_at(c, &self.text) } else { None };
+                        e.hover_shape = if shapes {
+                            e.shape_at(c, &self.text)
+                        } else if e.mode == Mode::Draw(Tool::Cut) && e.hover.is_none() {
+                            e.cut_at(c) // a piece cut earlier can be grabbed again
+                        } else {
+                            None
+                        };
                     }
                 }
                 false // selection still tracks the cursor
@@ -182,10 +188,14 @@ impl App {
                         e.begin_resize(idx, c, &self.text);
                     }
                     true
+                } else if let Some(idx) = e.cut_at(c).filter(|_| e.mode == Mode::Draw(Tool::Cut)) {
+                    e.begin_move(idx, c); // drag the cut piece
+                    true
                 } else if let Some(tool) = e.tool() {
                     e.begin(c, accent);
-                    // The smart eraser fills with the colour under the click.
-                    if tool == Tool::Eraser {
+                    // The smart eraser fills with the colour under the click; a cut fills
+                    // its hole with the colour where it starts.
+                    if matches!(tool, Tool::Eraser | Tool::Cut) {
                         let picked = pixel_at(&self.shot, c);
                         match (picked, &mut e.drawing) {
                             (Some(c), Some(a)) => a.color = c,
@@ -245,7 +255,7 @@ impl App {
                 (_, Some(Hit::Grip), _) => CursorIcon::Grab,
                 (_, Some(Hit::Panel), _) => CursorIcon::Default,
                 (_, Some(_), _) => CursorIcon::Pointer,
-                (_, None, Mode::Move) if e.hover_shape.is_some() => CursorIcon::Grab,
+                (_, None, Mode::Move | Mode::Draw(Tool::Cut)) if e.hover_shape.is_some() => CursorIcon::Grab,
                 (_, None, Mode::Move) => CursorIcon::Default,
                 (_, None, Mode::Resize) => match (e.hover_shape.and_then(|i| e.annotations.get(i)), self.cursor) {
                     (Some(a), Some(p)) => {

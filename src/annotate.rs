@@ -38,10 +38,12 @@ pub enum Tool {
     Pixelate,
     /// Smart eraser: a rectangle filled with the colour under the first click.
     Eraser,
+    /// Cuts out a rectangle of the picture and moves it.
+    Cut,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 12] = [
+    pub const ALL: [Tool; 13] = [
         Tool::Rect,
         Tool::Ellipse,
         Tool::Arrow,
@@ -54,6 +56,7 @@ impl Tool {
         Tool::Blur,
         Tool::Pixelate,
         Tool::Eraser,
+        Tool::Cut,
     ];
 
     pub fn label(self) -> &'static str {
@@ -70,6 +73,7 @@ impl Tool {
             Tool::Blur => tr!("Размытие", "Blur"),
             Tool::Pixelate => tr!("Пикселизация", "Pixelate"),
             Tool::Eraser => tr!("Умный ластик", "Smart eraser"),
+            Tool::Cut => tr!("Вырезать и сдвинуть", "Cut and move"),
         }
     }
 
@@ -88,6 +92,7 @@ impl Tool {
             Tool::Blur => 'b',
             Tool::Pixelate => 'x',
             Tool::Eraser => 'i',
+            Tool::Cut => 'g',
         }
     }
 
@@ -104,12 +109,12 @@ impl Tool {
     }
 
     pub fn uses_color(self) -> bool {
-        !matches!(self, Tool::Blur | Tool::Pixelate | Tool::Eraser)
+        !matches!(self, Tool::Blur | Tool::Pixelate | Tool::Eraser | Tool::Cut)
     }
 
     /// Whether the wheel changes anything (the smart eraser has no size).
     pub fn sized(self) -> bool {
-        self != Tool::Eraser
+        !matches!(self, Tool::Eraser | Tool::Cut)
     }
 }
 
@@ -131,6 +136,9 @@ pub enum Shape {
     Pixelate { a: P, b: P },
     /// Solid rectangle (smart eraser); the annotation's colour is the sampled one.
     Fill { a: P, b: P },
+    /// The picture's rectangle `a`–`b` moved by `d`; the hole left behind is filled
+    /// with the annotation's colour (sampled under the first click).
+    Cut { a: P, b: P, d: P },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -157,6 +165,7 @@ impl Annotation {
             Tool::Blur => Shape::Blur { a: p, b: p },
             Tool::Pixelate => Shape::Pixelate { a: p, b: p },
             Tool::Eraser => Shape::Fill { a: p, b: p },
+            Tool::Cut => Shape::Cut { a: p, b: p, d: (0.0, 0.0) },
         };
         Annotation { shape, color, size }
     }
@@ -171,7 +180,8 @@ impl Annotation {
             | Shape::Ruler { b, .. }
             | Shape::Blur { b, .. }
             | Shape::Pixelate { b, .. }
-            | Shape::Fill { b, .. } => *b = p,
+            | Shape::Fill { b, .. }
+            | Shape::Cut { b, .. } => *b = p,
             Shape::Pen { pts } | Shape::Marker { pts } => {
                 if pts.last().is_none_or(|l| (l.0 - p.0).hypot(l.1 - p.1) >= 1.5) {
                     pts.push(p);
@@ -209,7 +219,8 @@ impl Annotation {
             | Shape::Ellipse { a, b }
             | Shape::Blur { a, b }
             | Shape::Pixelate { a, b }
-            | Shape::Fill { a, b } => (a.0 - b.0).abs() >= 3.0 && (a.1 - b.1).abs() >= 3.0,
+            | Shape::Fill { a, b }
+            | Shape::Cut { a, b, .. } => (a.0 - b.0).abs() >= 3.0 && (a.1 - b.1).abs() >= 3.0,
             Shape::Arrow { a, b } | Shape::Line { a, b } | Shape::Ruler { a, b, .. } => span(a, b) >= 3.0,
             Shape::Pen { .. } | Shape::Marker { .. } | Shape::Step { .. } => true,
             Shape::Text { text, .. } => !text.trim().is_empty(),
@@ -251,6 +262,8 @@ impl Annotation {
                 Rect::new(at.0, at.1, w as f64, (asc + desc) as f64)
             }
             Shape::Step { at, .. } => Rect::new(at.0 - s, at.1 - s, 2.0 * s, 2.0 * s),
+            // The moved piece (what Move grabs and Resize would stretch).
+            Shape::Cut { a, b, d } => Rect::from_points((a.0 + d.0, a.1 + d.1), (b.0 + d.0, b.1 + d.1)),
             Shape::Rect { a, b }
             | Shape::Ellipse { a, b }
             | Shape::Arrow { a, b }
@@ -288,6 +301,11 @@ impl Annotation {
             Shape::Blur { a, b } => Shape::Blur { a: m(a), b: m(b) },
             Shape::Pixelate { a, b } => Shape::Pixelate { a: m(a), b: m(b) },
             Shape::Fill { a, b } => Shape::Fill { a: m(a), b: m(b) },
+            Shape::Cut { a, b, d } => {
+                // `d` is a displacement: mapped as the step from `a` to `a + d`.
+                let (ma, mad) = (m(a), m(&(a.0 + d.0, a.1 + d.1)));
+                Shape::Cut { a: ma, b: m(b), d: (mad.0 - ma.0, mad.1 - ma.1) }
+            }
         };
         Annotation { shape, ..self.clone() }
     }
@@ -323,6 +341,16 @@ impl Annotation {
             }
             Shape::Step { at, .. } => around(&[*at], s + 2.0),
             Shape::Blur { a, b } | Shape::Pixelate { a, b } | Shape::Fill { a, b } => around(&[*a, *b], 1.0),
+            Shape::Cut { a, b, d } => around(&[*a, *b, (a.0 + d.0, a.1 + d.1), (b.0 + d.0, b.1 + d.1)], 1.0),
+        }
+    }
+
+    /// Where a click grabs the shape: its painted area, or for a cut only the moved
+    /// piece (clicking the hole starts a new cut).
+    pub fn grab_rect(&self, text: &Text) -> Rect {
+        match self.shape {
+            Shape::Cut { .. } => self.frame(text),
+            _ => self.bounds(text),
         }
     }
 }
@@ -508,9 +536,13 @@ fn blur_radius(strength: i32) -> usize {
 pub fn context_margin(annotations: &[Annotation]) -> f64 {
     annotations
         .iter()
-        .filter(|a| matches!(a.shape, Shape::Blur { .. }))
-        // Three box passes of radius `size` reach 3 × size; a little extra for rounding.
-        .map(|a| (a.size as f64 * 3.0).ceil() + 2.0)
+        .filter_map(|a| match a.shape {
+            // Three box passes of radius `size` reach 3 × size; a little extra for rounding.
+            Shape::Blur { .. } => Some((a.size as f64 * 3.0).ceil() + 2.0),
+            // A moved piece comes from up to its displacement away.
+            Shape::Cut { d, .. } => Some(d.0.abs().max(d.1.abs()).ceil() + 2.0),
+            _ => None,
+        })
         .fold(0.0, f64::max)
 }
 
@@ -590,6 +622,16 @@ pub fn paint(a: &Annotation, cv: &mut Canvas, text: &Text, source: &Pixmap, fx: 
             let y = (at.1 as f32 + (asc - desc) / 2.0) * cv.scale;
             text.draw(cv.pm, &label, x, y, size * cv.scale, ink, cv.ox, cv.oy);
         }
+        Shape::Cut { a: p, b, d } => {
+            // Whole canvas pixels: the piece is the picture's own pixels, moved.
+            let sc = cv.scale as f64;
+            let r = |v: f64| (v * sc).round() as i32;
+            let (sw, sh) = (source.width() as i32, source.height() as i32);
+            let (x0, y0) = (r(p.0.min(b.0)).clamp(0, sw), r(p.1.min(b.1)).clamp(0, sh));
+            let (x1, y1) = (r(p.0.max(b.0)).clamp(0, sw), r(p.1.max(b.1)).clamp(0, sh));
+            let (dx, dy) = (r(d.0), r(d.1));
+            cut_pixels(cv.pm, cv.ox, cv.oy, source, [x0, y0, x1, y1], [dx, dy], premul(a.color));
+        }
         Shape::Fill { a: p, b } => {
             let r = SkRect::from_ltrb(p.0.min(b.0) as f32, p.1.min(b.1) as f32, p.0.max(b.0) as f32, p.1.max(b.1) as f32);
             let mut solid = paint_of(a.color);
@@ -620,12 +662,84 @@ pub fn paint(a: &Annotation, cv: &mut Canvas, text: &Text, source: &Pixmap, fx: 
     }
 }
 
+/// A colour as a premultiplied BGRA pixel.
+fn premul(c: Color) -> [u8; 4] {
+    let k = |v: u8| ((v as u32 * c.a as u32 + 127) / 255) as u8;
+    [k(c.b), k(c.g), k(c.r), c.a]
+}
+
+/// Paints a cut at 1:1 (canvas pixels in full-picture coordinates, `ox`/`oy` the
+/// target's offset): the hole `r` filled with `hole`, then the picture's pixels of `r`
+/// copied row by row to `r` moved by `d`.
+fn cut_pixels(pm: &mut PixmapMut, ox: i32, oy: i32, source: &Pixmap, r: [i32; 4], d: [i32; 2], hole: [u8; 4]) {
+    let (tw, th) = (pm.width() as i32, pm.height() as i32);
+    let sw = source.width() as i32;
+    let src = source.data();
+    let data = pm.data_mut();
+    let [x0, y0, x1, y1] = r;
+    let (hx0, hx1) = ((x0 - ox).max(0), (x1 - ox).min(tw));
+    if hx0 < hx1 {
+        for ty in (y0 - oy).max(0)..(y1 - oy).min(th) {
+            for px in data[((ty * tw + hx0) * 4) as usize..((ty * tw + hx1) * 4) as usize].chunks_exact_mut(4) {
+                px.copy_from_slice(&hole);
+            }
+        }
+    }
+    let (px0, px1) = ((x0 + d[0] - ox).max(0), (x1 + d[0] - ox).min(tw));
+    if px0 < px1 {
+        let n = ((px1 - px0) * 4) as usize;
+        for ty in (y0 + d[1] - oy).max(0)..(y1 + d[1] - oy).min(th) {
+            let (sx, sy) = (px0 + ox - d[0], ty + oy - d[1]);
+            let s0 = ((sy * sw + sx) * 4) as usize;
+            let d0 = ((ty * tw + px0) * 4) as usize;
+            data[d0..d0 + n].copy_from_slice(&src[s0..s0 + n]);
+        }
+    }
+}
+
 /// Blur or pixelate of `a` (content coordinates) on a canvas that shows the content
 /// zoomed (screen = content × `z` + `t`). The effect comes from the unzoomed `source`,
 /// exactly as at 1:1, and every screen pixel takes the patch pixel it covers: the
 /// patch stays cached while the view zooms and pans. False for other shapes.
 #[allow(clippy::too_many_arguments)]
 pub fn paint_fx_zoomed(a: &Annotation, pm: &mut PixmapMut, ox: i32, oy: i32, source: &Pixmap, fx: &FxCache, z: f64, t: (f64, f64)) -> bool {
+    if let Shape::Cut { a: p, b, d } = &a.shape {
+        // Content pixels as at 1:1, each screen pixel showing the one it covers.
+        let (sw, sh) = (source.width() as i32, source.height() as i32);
+        let (x0, y0) = ((p.0.min(b.0).round() as i32).clamp(0, sw), (p.1.min(b.1).round() as i32).clamp(0, sh));
+        let (x1, y1) = ((p.0.max(b.0).round() as i32).clamp(0, sw), (p.1.max(b.1).round() as i32).clamp(0, sh));
+        let (dx, dy) = (d.0.round() as i32, d.1.round() as i32);
+        let hole = premul(a.color);
+        let (sw, src) = (source.width() as usize, source.data());
+        let (tw, th) = (pm.width() as i32, pm.height() as i32);
+        // Content column / row under each target column / row (pixel centres).
+        let at = |s: i32, o: i32, t: f64| ((s + o) as f64 + 0.5 - t) / z;
+        let cols: Vec<i32> = (0..tw).map(|x| at(x, ox, t.0).floor() as i32).collect();
+        // Target columns whose content column lies in [lo, hi): one run, cols ascend.
+        let run = |lo: i32, hi: i32| (cols.partition_point(|&c| c < lo), cols.partition_point(|&c| c < hi));
+        let (hx0, hx1) = run(x0, x1);
+        let (px0, px1) = run(x0 + dx, x1 + dx);
+        // Zoomed in, a piece can cover the whole screen: rows go to all cores.
+        let stride = tw as usize * 4;
+        par_rows(pm.data_mut(), stride, th as usize, |first, band| {
+            for (i, line) in band.chunks_exact_mut(stride).enumerate() {
+                let cy = at((first + i) as i32, oy, t.1).floor() as i32;
+                if (y0..y1).contains(&cy) {
+                    for px in line[hx0 * 4..hx1 * 4].chunks_exact_mut(4) {
+                        px.copy_from_slice(&hole);
+                    }
+                }
+                let sy = cy - dy;
+                if (y0..y1).contains(&sy) {
+                    let row = &src[sy as usize * sw * 4..][..sw * 4];
+                    for (px, &cx) in line[px0 * 4..px1 * 4].chunks_exact_mut(4).zip(&cols[px0..px1]) {
+                        px.copy_from_slice(&row[(cx - dx) as usize * 4..][..4]);
+                    }
+                }
+            }
+        });
+        return true;
+    }
     let (Shape::Blur { a: p, b } | Shape::Pixelate { a: p, b }) = &a.shape else { return false };
     let pixelate = matches!(a.shape, Shape::Pixelate { .. });
     let (sw, sh) = (source.width() as i32, source.height() as i32);
@@ -948,6 +1062,33 @@ mod tests {
             assert_eq!(img.pixel(5, 5), orig.pixel(5, 5), "{tool:?}: outside untouched");
             let inside = img.pixel(40, 25).unwrap();
             assert!(inside[0] > 30 && inside[0] < 225, "{tool:?}: checkerboard averaged, got {inside:?}");
+        }
+    }
+
+    #[test]
+    fn cut_moves_the_pictures_pixels_and_leaves_a_filled_hole() {
+        let text = Text::load("sans-serif").unwrap();
+        for scale in [1u32, 2] {
+            // Every pixel tells where it came from.
+            let mut orig = Image::new(100 * scale, 60 * scale);
+            for (i, px) in orig.data.chunks_exact_mut(4).enumerate() {
+                let (x, y) = (i % (100 * scale) as usize, i / (100 * scale) as usize);
+                px.copy_from_slice(&[x as u8, y as u8, 7, 255]);
+            }
+            let mut img = orig.clone();
+            let mut a = Annotation::start(Tool::Cut, (10.0, 10.0), Color::rgb(0, 0, 255), 0.0);
+            a.drag_to((30.0, 25.0));
+            if let Shape::Cut { d, .. } = &mut a.shape {
+                *d = (50.0, 20.0);
+            }
+            apply(&mut img, &[a.clone()], Rect::new(0.0, 0.0, 100.0, 60.0), &text);
+            let s = scale as i64;
+            // The piece shows what was at its source; the hole is the sampled colour.
+            assert_eq!(img.pixel(65 * s, 38 * s), orig.pixel(15 * s, 18 * s), "scale {s}: moved piece");
+            assert_eq!(img.pixel(12 * s, 12 * s).unwrap(), [255, 0, 0, 255], "scale {s}: hole (BGRA)");
+            assert_eq!(img.pixel(5 * s, 5 * s), orig.pixel(5 * s, 5 * s), "scale {s}: elsewhere untouched");
+            // A capture of only the destination still gets the piece: its margin reaches the source.
+            assert!(context_margin(&[a]) >= 50.0);
         }
     }
 

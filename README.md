@@ -123,6 +123,7 @@ click the active tool again) and select the region:
 | Resize shapes: drag from near a corner, the opposite one stays (Shift keeps proportions; text and step numbers grow with it) | Z | — |
 | Rectangle, Ellipse, Arrow, Line (hold Alt on arrows and lines for 45° steps) | R, E, A, L | stroke width |
 | Ruler: a line with its length in pixels (and the horizontal × vertical span when slanted; Alt for 45° steps) | U | stroke width |
+| Cut and move: drag out an area, then drag the piece anywhere; the hole takes the colour under the first click. Drag a piece again later to move it on (Move works too) | G | — |
 | Pen, Highlighter (hold Shift for a straight line, Alt for one in 45° steps) | P, H | width |
 | Text (click, type, Enter) | T | font size |
 | Step numbers (1, 2, 3…) | N | circle size |
