@@ -28,6 +28,8 @@ pub enum Tool {
     Ellipse,
     Arrow,
     Line,
+    /// A measured line: end ticks and its length in pixels.
+    Ruler,
     Pen,
     Marker,
     Text,
@@ -39,11 +41,12 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub const ALL: [Tool; 11] = [
+    pub const ALL: [Tool; 12] = [
         Tool::Rect,
         Tool::Ellipse,
         Tool::Arrow,
         Tool::Line,
+        Tool::Ruler,
         Tool::Pen,
         Tool::Marker,
         Tool::Text,
@@ -59,6 +62,7 @@ impl Tool {
             Tool::Ellipse => tr!("Эллипс", "Ellipse"),
             Tool::Arrow => tr!("Стрелка", "Arrow"),
             Tool::Line => tr!("Линия", "Line"),
+            Tool::Ruler => tr!("Линейка", "Ruler"),
             Tool::Pen => tr!("Карандаш", "Pen"),
             Tool::Marker => tr!("Маркер", "Highlighter"),
             Tool::Text => tr!("Текст", "Text"),
@@ -76,6 +80,7 @@ impl Tool {
             Tool::Ellipse => 'e',
             Tool::Arrow => 'a',
             Tool::Line => 'l',
+            Tool::Ruler => 'u',
             Tool::Pen => 'p',
             Tool::Marker => 'h',
             Tool::Text => 't',
@@ -114,6 +119,9 @@ pub enum Shape {
     Ellipse { a: P, b: P },
     Arrow { a: P, b: P },
     Line { a: P, b: P },
+    /// `unit`: picture pixels per drawn unit (1, or 1/z as shown zoomed), so the
+    /// label always gives the length in the picture's pixels.
+    Ruler { a: P, b: P, unit: f64 },
     Pen { pts: Vec<P> },
     Marker { pts: Vec<P> },
     /// `at` is the top-left of the text box.
@@ -141,6 +149,7 @@ impl Annotation {
             Tool::Ellipse => Shape::Ellipse { a: p, b: p },
             Tool::Arrow => Shape::Arrow { a: p, b: p },
             Tool::Line => Shape::Line { a: p, b: p },
+            Tool::Ruler => Shape::Ruler { a: p, b: p, unit: 1.0 },
             Tool::Pen => Shape::Pen { pts: vec![p] },
             Tool::Marker => Shape::Marker { pts: vec![p] },
             Tool::Text => Shape::Text { at: p, text: String::new() },
@@ -159,6 +168,7 @@ impl Annotation {
             | Shape::Ellipse { b, .. }
             | Shape::Arrow { b, .. }
             | Shape::Line { b, .. }
+            | Shape::Ruler { b, .. }
             | Shape::Blur { b, .. }
             | Shape::Pixelate { b, .. }
             | Shape::Fill { b, .. } => *b = p,
@@ -200,7 +210,7 @@ impl Annotation {
             | Shape::Blur { a, b }
             | Shape::Pixelate { a, b }
             | Shape::Fill { a, b } => (a.0 - b.0).abs() >= 3.0 && (a.1 - b.1).abs() >= 3.0,
-            Shape::Arrow { a, b } | Shape::Line { a, b } => span(a, b) >= 3.0,
+            Shape::Arrow { a, b } | Shape::Line { a, b } | Shape::Ruler { a, b, .. } => span(a, b) >= 3.0,
             Shape::Pen { .. } | Shape::Marker { .. } | Shape::Step { .. } => true,
             Shape::Text { text, .. } => !text.trim().is_empty(),
         }
@@ -245,6 +255,7 @@ impl Annotation {
             | Shape::Ellipse { a, b }
             | Shape::Arrow { a, b }
             | Shape::Line { a, b }
+            | Shape::Ruler { a, b, .. }
             | Shape::Blur { a, b }
             | Shape::Pixelate { a, b }
             | Shape::Fill { a, b } => Rect::from_points(*a, *b),
@@ -256,6 +267,9 @@ impl Annotation {
     pub fn zoomed(&self, z: f64, dx: f64, dy: f64) -> Annotation {
         let mut out = self.mapped(|p| (p.0 * z + dx, p.1 * z + dy));
         out.size = self.size * z as f32;
+        if let Shape::Ruler { unit, .. } = &mut out.shape {
+            *unit /= z;
+        }
         out
     }
 
@@ -266,6 +280,7 @@ impl Annotation {
             Shape::Ellipse { a, b } => Shape::Ellipse { a: m(a), b: m(b) },
             Shape::Arrow { a, b } => Shape::Arrow { a: m(a), b: m(b) },
             Shape::Line { a, b } => Shape::Line { a: m(a), b: m(b) },
+            Shape::Ruler { a, b, unit } => Shape::Ruler { a: m(a), b: m(b), unit: *unit },
             Shape::Pen { pts } => Shape::Pen { pts: pts.iter().map(m).collect() },
             Shape::Marker { pts } => Shape::Marker { pts: pts.iter().map(m).collect() },
             Shape::Text { at, text } => Shape::Text { at: m(at), text: text.clone() },
@@ -293,6 +308,14 @@ impl Annotation {
         match &self.shape {
             Shape::Rect { a, b } | Shape::Ellipse { a, b } | Shape::Line { a, b } => around(&[*a, *b], s / 2.0 + 2.0),
             Shape::Arrow { a, b } => around(&[*a, *b], arrow_head(s as f32) as f64 + s / 2.0 + 2.0),
+            Shape::Ruler { a, b, unit } => {
+                let ends = around(&[*a, *b], ruler_tick(s as f32) as f64 / 2.0 + s / 2.0 + 2.0);
+                let l = ruler_label(*a, *b, *unit, self.size, text);
+                let pill = Rect::new(l.x as f64 - 2.0, l.y as f64 - 2.0, l.w as f64 + 4.0, l.h as f64 + 4.0);
+                let (x0, y0) = (ends.x.min(pill.x), ends.y.min(pill.y));
+                let (x1, y1) = ((ends.x + ends.w).max(pill.x + pill.w), (ends.y + ends.h).max(pill.y + pill.h));
+                Rect::new(x0, y0, x1 - x0, y1 - y0)
+            }
             Shape::Pen { pts } | Shape::Marker { pts } => around(pts, s / 2.0 + 2.0),
             Shape::Text { at, text: t } => {
                 let (w, asc, desc) = text.bold().measure(if t.is_empty() { " " } else { t }, self.size);
@@ -306,6 +329,54 @@ impl Annotation {
 
 fn arrow_head(width: f32) -> f32 {
     (width * 4.0).max(12.0)
+}
+
+/// Length of the ticks across a ruler's ends.
+fn ruler_tick(width: f32) -> f32 {
+    width * 3.0 + 10.0
+}
+
+/// A ruler's length label and its pill (annotation units), centred on the middle.
+struct RulerLabel {
+    text: String,
+    font: f32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    asc: f32,
+}
+
+fn ruler_label(a: P, b: P, unit: f64, width: f32, text: &Text) -> RulerLabel {
+    let (dx, dy) = ((b.0 - a.0) * unit, (b.1 - a.1) * unit);
+    let len = dx.hypot(dy).round();
+    let (ax, ay) = (dx.abs().round(), dy.abs().round());
+    // A slanted ruler also gives its horizontal and vertical spans.
+    let text_s = if ax >= 1.0 && ay >= 1.0 { format!("{len} px  ({ax} × {ay})") } else { format!("{len} px") };
+    // Sizes are drawn units: they follow the stroke width (and the zoom with it).
+    let font = width * 1.5 + 10.0;
+    let (tw, asc, desc) = text.bold().measure(&text_s, font);
+    let (pad_x, pad_y) = (font * 0.45, font * 0.2);
+    let (w, h) = (tw + 2.0 * pad_x, asc + desc + 2.0 * pad_y);
+    let (cx, cy) = (((a.0 + b.0) / 2.0) as f32, ((a.1 + b.1) / 2.0) as f32);
+    RulerLabel { text: text_s, font, x: cx - w / 2.0, y: cy - h / 2.0, w, h, asc: asc + pad_y }
+}
+
+/// Rounded rectangle path.
+pub fn rounded(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
+    let r = r.min(w / 2.0).min(h / 2.0).max(0.0);
+    let mut pb = PathBuilder::new();
+    pb.move_to(x + r, y);
+    pb.line_to(x + w - r, y);
+    pb.quad_to(x + w, y, x + w, y + r);
+    pb.line_to(x + w, y + h - r);
+    pb.quad_to(x + w, y + h, x + w - r, y + h);
+    pb.line_to(x + r, y + h);
+    pb.quad_to(x, y + h, x, y + h - r);
+    pb.line_to(x, y + r);
+    pb.quad_to(x, y, x + r, y);
+    pb.close();
+    pb.finish()
 }
 
 /// Turns a stroke into a fill path in target coordinates (`path` is in full-picture
@@ -458,6 +529,23 @@ pub fn paint(a: &Annotation, cv: &mut Canvas, text: &Text, source: &Pixmap, fx: 
             cv.stroke(r.and_then(PathBuilder::from_oval), &c, s);
         }
         Shape::Line { a: p, b } => cv.stroke(line(*p, *b), &c, s),
+        Shape::Ruler { a: p, b, unit } => {
+            cv.stroke(line(*p, *b), &c, s);
+            // Ticks across both ends.
+            let (dx, dy) = ((b.0 - p.0) as f32, (b.1 - p.1) as f32);
+            let len = dx.hypot(dy).max(0.001);
+            let half = ruler_tick(s) / 2.0;
+            let (nx, ny) = ((-dy / len * half) as f64, (dx / len * half) as f64);
+            for e in [p, b] {
+                cv.stroke(line((e.0 - nx, e.1 - ny), (e.0 + nx, e.1 + ny)), &c, s);
+            }
+            let l = ruler_label(*p, *b, *unit, s, text);
+            cv.fill(rounded(l.x, l.y, l.w, l.h, l.h / 2.0), &c);
+            let ink = if luminance(a.color) > 0.6 { Color::rgb(0, 0, 0) } else { Color::rgb(255, 255, 255) };
+            let x = (l.x + l.font * 0.45) * cv.scale;
+            let y = (l.y + l.asc) * cv.scale;
+            text.bold().draw(cv.pm, &l.text, x, y, l.font * cv.scale, ink, cv.ox, cv.oy);
+        }
         Shape::Arrow { a: p, b } => {
             let (dx, dy) = ((b.0 - p.0) as f32, (b.1 - p.1) as f32);
             let len = dx.hypot(dy).max(0.001);
@@ -895,6 +983,26 @@ mod tests {
         apply(&mut big, std::slice::from_ref(&a), outer, &text);
         let got = big.crop(Rect::new(sel.x - outer.x, sel.y - outer.y, sel.w, sel.h)).unwrap();
         assert!(got.data == overlay.crop(sel).unwrap().data, "capture differs from the overlay");
+    }
+
+    #[test]
+    fn ruler_measures_picture_pixels_at_any_zoom() {
+        let text = Text::load("sans-serif").unwrap();
+        let mut r = Annotation::start(Tool::Ruler, (10.0, 20.0), Color::rgb(255, 0, 0), 3.0);
+        r.drag_to((310.0, 420.0));
+        let label = |a: &Annotation| match a.shape {
+            Shape::Ruler { a: p, b, unit } => ruler_label(p, b, unit, a.size, &text).text,
+            _ => unreachable!(),
+        };
+        assert_eq!(label(&r), "500 px  (300 × 400)");
+        // Zoomed 4×, it is drawn four times longer but still measures the picture.
+        assert_eq!(label(&r.zoomed(4.0, -100.0, 50.0)), "500 px  (300 × 400)");
+        let mut flat = Annotation::start(Tool::Ruler, (0.0, 0.0), Color::rgb(255, 0, 0), 3.0);
+        flat.drag_to((120.4, 0.0));
+        assert_eq!(label(&flat), "120 px");
+        // The label lies inside the bounds (damage tracking repaints it).
+        let (b, l) = (r.bounds(&text), match r.shape { Shape::Ruler { a, b, unit } => ruler_label(a, b, unit, 3.0, &text), _ => unreachable!() });
+        assert!(b.x <= l.x as f64 && b.y <= l.y as f64 && b.x + b.w >= (l.x + l.w) as f64 && b.y + b.h >= (l.y + l.h) as f64);
     }
 
     #[test]

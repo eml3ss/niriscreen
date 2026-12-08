@@ -314,7 +314,7 @@ impl Editor {
     pub fn draw_to(&mut self, p: P, straight: bool, snap: bool) {
         let Some(a) = &mut self.drawing else { return };
         match &a.shape {
-            Shape::Arrow { a: from, .. } | Shape::Line { a: from, .. } => {
+            Shape::Arrow { a: from, .. } | Shape::Line { a: from, .. } | Shape::Ruler { a: from, .. } => {
                 let to = if snap { snap_angle(*from, p) } else { p };
                 a.drag_to(to);
             }

@@ -122,6 +122,7 @@ click the active tool again) and select the region:
 | Move shapes already drawn (dashed frame on hover) | V | — |
 | Resize shapes: drag from near a corner, the opposite one stays (Shift keeps proportions; text and step numbers grow with it) | Z | — |
 | Rectangle, Ellipse, Arrow, Line (hold Alt on arrows and lines for 45° steps) | R, E, A, L | stroke width |
+| Ruler: a line with its length in pixels (and the horizontal × vertical span when slanted; Alt for 45° steps) | U | stroke width |
 | Pen, Highlighter (hold Shift for a straight line, Alt for one in 45° steps) | P, H | width |
 | Text (click, type, Enter) | T | font size |
 | Step numbers (1, 2, 3…) | N | circle size |

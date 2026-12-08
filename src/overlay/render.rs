@@ -858,6 +858,14 @@ fn icon(tg: &mut Target, hit: Hit, cx: f32, cy: f32, c: Color) {
             tg.fill_path(head.finish(), &p);
         }
         Hit::Tool(Tool::Line) => tg.stroke_path(seg(&[(-7.0, 7.0), (7.0, -7.0)]), &p, &line),
+        Hit::Tool(Tool::Ruler) => {
+            // A ruler with marks along its top edge.
+            tg.stroke_path(rounded(cx - 9.0, cy - 4.5, 18.0, 9.0, 1.5), &p, &line);
+            let thin = Stroke { width: 1.5, ..Default::default() };
+            for (x, len) in [(-5.0, 3.5), (-1.5, 2.0), (2.0, 3.5), (5.5, 2.0)] {
+                tg.stroke_path(seg(&[(x, -4.5), (x, -4.5 + len)]), &p, &thin);
+            }
+        }
         Hit::Tool(Tool::Pen) => {
             let mut pb = PathBuilder::new();
             pb.move_to(cx - 8.0, cy + 4.0);
@@ -1010,19 +1018,7 @@ fn handles(tg: &mut Target, r: Rect, t: &Theme) {
 }
 
 fn rounded(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
-    let r = r.min(w / 2.0).min(h / 2.0).max(0.0);
-    let mut pb = PathBuilder::new();
-    pb.move_to(x + r, y);
-    pb.line_to(x + w - r, y);
-    pb.quad_to(x + w, y, x + w, y + r);
-    pb.line_to(x + w, y + h - r);
-    pb.quad_to(x + w, y + h, x + w - r, y + h);
-    pb.line_to(x + r, y + h);
-    pb.quad_to(x, y + h, x, y + h - r);
-    pb.line_to(x, y + r);
-    pb.quad_to(x, y, x + r, y);
-    pb.close();
-    pb.finish()
+    annotate::rounded(x, y, w, h, r)
 }
 
 /// Dark panel colour for the toolbar, tooltips and the size pill.
@@ -1455,6 +1451,13 @@ mod tests {
             Box::new(move |s| s.ed.begin((1100.0, 200.0), accent)),
             Box::new(|s| s.ed.draw_to((1180.5, 260.25), false, false)),
             Box::new(|s| s.ed.end_draw()),
+            // A ruler: its label grows and moves with the drag, then snaps (Alt).
+            Box::new(|s| s.ed.pick(Mode::Draw(Tool::Ruler))),
+            Box::new(move |s| s.ed.begin((300.0, 700.0), accent)),
+            Box::new(|s| s.ed.draw_to((420.3, 741.7), false, false)),
+            Box::new(|s| s.ed.draw_to((900.6, 820.2), false, false)),
+            Box::new(|s| s.ed.draw_to((900.6, 820.2), false, true)),
+            Box::new(|s| s.ed.end_draw()),
             Box::new(|s| s.ed.pick(Mode::Resize)),
             Box::new(|s| s.ed.hover_shape = Some(0)), // dashed outline with corner handles
             Box::new(|s| s.ed.begin_resize(0, (600.0, 410.0), &text)),
@@ -1518,6 +1521,13 @@ mod tests {
         ed.pick(Mode::Draw(Tool::Arrow));
         ed.begin((300.0, 420.0), theme.accent);
         ed.draw_to((520.0, 300.0), false, false);
+        ed.end_draw();
+        ed.pick(Mode::Draw(Tool::Ruler));
+        ed.begin((660.0, 640.0), theme.accent);
+        ed.draw_to((1100.0, 640.0), false, false);
+        ed.end_draw();
+        ed.begin((300.0, 500.0), PALETTE[1]);
+        ed.draw_to((560.0, 640.0), false, false);
         ed.end_draw();
         ed.pick(Mode::Resize);
         ed.hover = Some(Hit::Tool(Tool::Eraser));
