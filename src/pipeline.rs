@@ -187,12 +187,12 @@ pub fn notify_saved(icon: &Path, file: &Path, title: &str, body: &str) -> Result
             Command::new("noctalia").args(["msg", "annotate"]).arg(file).spawn().context("running noctalia")?;
         }
         "delete" => {
-            let trashed = Command::new("gio").arg("trash").arg("--").arg(file).status().is_ok_and(|s| s.success());
-            if !trashed {
+            // For good, not to the trash.
+            if let Err(e) = std::fs::remove_file(file) {
                 Command::new("notify-send")
                     .args(["-a", "niriscreen", "-u", "critical"])
-                    .arg(tr!("Не удалось переместить снимок в корзину", "Could not move the screenshot to the trash"))
-                    .arg(file)
+                    .arg(tr!("Не удалось удалить снимок", "Could not delete the screenshot"))
+                    .arg(format!("{}: {e}", file.display()))
                     .spawn()
                     .context("running notify-send")?;
             }

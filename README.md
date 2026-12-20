@@ -5,7 +5,7 @@ A screenshot tool for [niri](https://github.com/YaLTeR/niri), written in Rust.
 - Region selection on a frozen frame, across monitors too; window snapping, magnifier with a colour picker
 - Hotkeys through niri's own binds, no keyboard grabbing of its own
 - PNG, JPEG XL, AVIF, WebP; save, clipboard, notifications, a custom command
-- The saved-capture notification has buttons: open, show in folder, edit (Noctalia's annotator, only there), move to trash; clicking the notification opens the file. On Noctalia they are icons when a Nerd Font is installed
+- The saved-capture notification has buttons: open, show in folder, edit (Noctalia's annotator, only there), delete (for good, not to the trash); clicking the notification opens the file. On Noctalia they are icons when a Nerd Font is installed
 - JSON theme applied live, with inheritance for generated palettes
 - Tray icon and a GTK4 + libadwaita settings window that doesn't stay in the background
 - Russian and English UI
