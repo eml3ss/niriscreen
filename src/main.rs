@@ -61,7 +61,7 @@ enum Cmd {
         #[arg(short, default_value_t = 10)]
         n: usize,
     },
-    /// Notification for a saved capture with Open / Show in folder buttons (internal:
+    /// Notification for a saved capture with its buttons (internal:
     /// stays until the notification is closed, to act on the click).
     #[command(hide = true)]
     Notify {

@@ -131,13 +131,13 @@ pub fn wl_copy(mime: &str, data: &[u8]) -> Result<()> {
 
 fn notify(thumb: &Path, saved: Option<&Path>, image: &Image) -> Result<()> {
     let (title, body) = match saved {
-        Some(p) => (tr!("Скриншот сохранён", "Screenshot saved"), format!("{}×{} · {}", image.width, image.height, p.display())),
+        Some(p) => (tr!("Скриншот сохранён", "Screenshot saved"), format!("{}×{} · {}", image.width, image.height, p.file_name().unwrap_or(p.as_os_str()).to_string_lossy())),
         None => (
             tr!("Скриншот скопирован", "Screenshot copied"),
             trf!("{}×{} · в буфере обмена", "{}×{} · in the clipboard", image.width, image.height),
         ),
     };
-    // A saved file gets Open / Show in folder buttons. Answering them needs a process
+    // A saved file gets buttons (open, folder, edit, delete). Answering them needs a process
     // that waits for the click, so a detached `niriscreen notify` sends that one.
     if let Some(file) = saved {
         let waiter = Command::new(crate::tray::main_exe())
@@ -164,26 +164,72 @@ fn notify(thumb: &Path, saved: Option<&Path>, image: &Image) -> Result<()> {
     Ok(())
 }
 
-/// Shows a notification for a saved `file` with Open / Show in folder buttons and does
-/// what the click asks (waits until the notification is closed).
+/// Shows a notification for a saved `file` with Open / Show in folder / Edit / Delete
+/// buttons and does what the click asks (waits until the notification is closed).
+/// A click on the notification itself opens the file.
 pub fn notify_saved(icon: &Path, file: &Path, title: &str, body: &str) -> Result<()> {
+    let noctalia = server_is_noctalia();
     let out = Command::new("notify-send")
         .args(["-a", "niriscreen", "-i"])
         .arg(icon)
-        .arg(format!("--action=open={}", tr!("Открыть", "Open")))
-        .arg(format!("--action=folder={}", tr!("Показать в папке", "Show in folder")))
+        .args(saved_actions(noctalia, noctalia && has_icon_font()).map(|(key, label)| format!("--action={key}={label}")))
         .args([title, body])
         .stdin(Stdio::null())
         .output()
         .context("running notify-send")?;
     match String::from_utf8_lossy(&out.stdout).trim() {
-        "open" => {
+        "default" | "open" => {
             Command::new("xdg-open").arg(file).spawn().context("running xdg-open")?;
         }
         "folder" => show_in_folder(file)?,
+        // Noctalia's annotator; it saves the result as a new file.
+        "edit" => {
+            Command::new("noctalia").args(["msg", "annotate"]).arg(file).spawn().context("running noctalia")?;
+        }
+        "delete" => {
+            let trashed = Command::new("gio").arg("trash").arg("--").arg(file).status().is_ok_and(|s| s.success());
+            if !trashed {
+                Command::new("notify-send")
+                    .args(["-a", "niriscreen", "-u", "critical"])
+                    .arg(tr!("Не удалось переместить снимок в корзину", "Could not move the screenshot to the trash"))
+                    .arg(file)
+                    .spawn()
+                    .context("running notify-send")?;
+            }
+        }
         _ => {} // closed or expired
     }
     Ok(())
+}
+
+/// Buttons of the saved-capture notification: (key, label). `icons` labels them with
+/// icon font glyphs; editing needs Noctalia's annotator.
+fn saved_actions(noctalia: bool, icons: bool) -> impl Iterator<Item = (&'static str, &'static str)> {
+    let pick = move |icon: &'static str, text: &'static str| if icons { icon } else { text };
+    [
+        ("default", tr!("Открыть", "Open")), // the click on the notification, not a button
+        ("open", pick("\u{f03e}", tr!("Открыть", "Open"))),
+        ("folder", pick("\u{f115}", tr!("Показать в папке", "Show in folder"))),
+        ("edit", pick("\u{f040}", tr!("Изменить", "Edit"))),
+        ("delete", pick("\u{f014}", tr!("Удалить", "Delete"))),
+    ]
+    .into_iter()
+    .filter(move |(key, _)| noctalia || *key != "edit")
+}
+
+fn server_is_noctalia() -> bool {
+    Command::new("gdbus")
+        .args(["call", "--session", "--dest", "org.freedesktop.Notifications"])
+        .args(["--object-path", "/org/freedesktop/Notifications"])
+        .args(["--method", "org.freedesktop.Notifications.GetServerInformation"])
+        .output()
+        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).starts_with("('noctalia'"))
+}
+
+/// Whether an installed font (any Nerd Font) has the button glyphs. Noctalia keeps its
+/// own icon buttons for itself, but draws labels as text, so glyphs give the same look.
+fn has_icon_font() -> bool {
+    Command::new("fc-list").args([":charset=f014 f03e f040 f115", "family"]).output().is_ok_and(|o| !o.stdout.is_empty())
 }
 
 /// Opens the file manager at `file` with it selected (FileManager1 over D-Bus), or just
@@ -223,6 +269,16 @@ fn file_uri(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_notification_buttons() {
+        let keys = |n, i| saved_actions(n, i).map(|(k, _)| k).collect::<Vec<_>>();
+        assert_eq!(keys(true, true), ["default", "open", "folder", "edit", "delete"]);
+        assert_eq!(keys(false, false), ["default", "open", "folder", "delete"]);
+        // Glyph labels are single characters; without the font they are words.
+        assert!(saved_actions(true, true).skip(1).all(|(_, l)| l.chars().count() == 1));
+        assert!(saved_actions(true, false).all(|(_, l)| l.chars().count() > 1));
+    }
 
     #[test]
     fn file_uris_are_escaped() {
