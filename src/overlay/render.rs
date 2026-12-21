@@ -1201,8 +1201,8 @@ fn magnifier_layout(s: &Scene, cx: f64, cy: f64, sx: f64, sy: f64, pixels: u32) 
     if y + size + 6.0 + lh > h {
         y = (cy as f32 - 24.0 - size - 6.0 - lh).floor();
     }
-    let label_x = (x + (size - readout) / 2.0).floor();
-    let bounds = Rect::new(x.min(label_x) as f64, y as f64, readout.max(size) as f64 + 1.0, (size + 6.0 + lh) as f64);
+    let label_x = (x + (size - readout) / 2.0).floor().max(0.0);
+    let bounds = Rect::new(x.min(label_x) as f64, y as f64, ((x + size).max(label_x + readout) - x.min(label_x)) as f64 + 1.0, (size + 6.0 + lh) as f64);
     MagnifierLayout { x: x as i64, y: y as i64, side, zoom, mid: (side - zoom) / 2, px, py, label, label_x, bounds }
 }
 
@@ -1359,6 +1359,7 @@ mod tests {
             Scene { magnifier: Some(5), ..scene((3.0, 1070.0), None) },
             Scene { magnifier: Some(49), ..scene((3.0, 1070.0), None) },
             Scene { magnifier: Some(49), ..scene((90.0, 990.0), None) },
+            Scene { magnifier: Some(5), ..scene((2.0, 500.0), None) }, // readout held on screen
             Scene { magnifier: Some(27), ..scene((701.0, 403.0), None) },
             Scene { magnifier: Some(29), ..scene((712.0, 398.0), None) },
             Scene { magnifier: Some(9), ..scene((713.0, 399.0), None) },
