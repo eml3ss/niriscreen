@@ -171,6 +171,8 @@ fn capture_and_process(cfg: &Config, workflow: &str, kind: CaptureKind, tasks: &
 
     let image = match kind {
         CaptureKind::Region => {
+            let theme_path = cfg.theme_path();
+            let preloaded = overlay::preload(&theme_path);
             // Window list first: hovering a window in the overlay snaps to it.
             let windows = if cfg.capture.window_snap {
                 niri::ipc::visible_windows().unwrap_or_else(|e| {
@@ -190,8 +192,7 @@ fn capture_and_process(cfg: &Config, workflow: &str, kind: CaptureKind, tasks: &
             };
             // The drawing toolbar starts on the focused output.
             let toolbar_on = cfg.capture.editor.then(|| niri::ipc::focused_output().ok());
-            let theme_path = cfg.theme_path();
-            match overlay::select(plain.clone(), with_cursor.clone(), show_cursor, windows, &theme_path, toolbar_on)? {
+            match overlay::select(plain.clone(), with_cursor.clone(), show_cursor, windows, &theme_path, preloaded, toolbar_on)? {
                 Selection::Area { rect, annotations, cursor } => {
                     let shot = match with_cursor {
                         Some(with) if cursor => with,

@@ -207,7 +207,22 @@ struct App {
     gpu_tx: Option<calloop::channel::Sender<gpu::Gpu>>,
 }
 
-/// Shows the overlay. `toolbar_on`: the output (by name) whose top the drawing toolbar
+/// Loads the theme and its font on a thread: started before the capture, they are ready
+/// by the time the overlay needs them.
+pub fn preload(theme_path: &Path) -> std::thread::JoinHandle<Result<(Theme, Text)>> {
+    let path = theme_path.to_path_buf();
+    std::thread::spawn(move || {
+        let theme = Theme::load(&path).unwrap_or_else(|e| {
+            eprintln!("niriscreen: {e:#}; using the default theme");
+            Theme::default()
+        });
+        let text = Text::load(&theme.font.family)?;
+        text.bold(); // the toolbar's Text and Step tools; another font lookup
+        Ok((theme, text))
+    })
+}
+
+/// Shows the overlay, with the theme and font from [`preload`]. `toolbar_on`: the output (by name) whose top the drawing toolbar
 /// starts on; None hides the toolbar.
 ///
 /// `with_cursor` is the same capture with the pointer in it; `show_cursor` says which one
@@ -218,14 +233,11 @@ pub fn select(
     show_cursor: bool,
     windows: Vec<Window>,
     theme_path: &Path,
+    preloaded: std::thread::JoinHandle<Result<(Theme, Text)>>,
     toolbar_on: Option<Option<String>>,
 ) -> Result<Selection> {
     let show_cursor = show_cursor && with_cursor.is_some();
-    let theme = Theme::load(theme_path).unwrap_or_else(|e| {
-        eprintln!("niriscreen: {e:#}; using the default theme");
-        Theme::default()
-    });
-    let text = Text::load(&theme.font.family)?;
+    let (theme, text) = preloaded.join().map_err(|_| anyhow!("loading the theme failed"))??;
 
     let conn = Connection::connect_to_env().context("connecting to Wayland")?;
     let (globals, mut queue) = registry_queue_init::<App>(&conn)?;

@@ -169,8 +169,10 @@ fn notify(thumb: &Path, saved: Option<&Path>, image: &Image) -> Result<()> {
 /// A click on the notification itself opens the file.
 pub fn notify_saved(icon: &Path, file: &Path, title: &str, body: &str) -> Result<()> {
     let noctalia = server_is_noctalia();
-    let out = Command::new("notify-send")
-        .args(["-a", "niriscreen", "-i"])
+    // A server may keep the notification in its history and never report it closed: without
+    // a limit every screenshot would leave a process waiting for good.
+    let out = Command::new("timeout")
+        .args([BUTTONS_WORK_FOR, "notify-send", "-a", "niriscreen", "-i"])
         .arg(icon)
         .args(saved_actions(noctalia, noctalia && has_icon_font()).map(|(key, label)| format!("--action={key}={label}")))
         .args([title, body])
@@ -201,6 +203,9 @@ pub fn notify_saved(icon: &Path, file: &Path, title: &str, body: &str) -> Result
     }
     Ok(())
 }
+
+/// How long the buttons of a saved capture's notification are answered, in seconds.
+const BUTTONS_WORK_FOR: &str = "600";
 
 /// Buttons of the saved-capture notification: (key, label). `icons` labels them with
 /// icon font glyphs; editing needs Noctalia's annotator.

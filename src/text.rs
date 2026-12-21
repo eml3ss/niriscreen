@@ -9,7 +9,7 @@
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::process::Command;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use ab_glyph::{Font, FontVec, GlyphId, PxScale, ScaleFont, VariableFont, point};
 use anyhow::{Context, Result};
@@ -33,7 +33,7 @@ type Key = (GlyphId, u32, u8, u8);
 pub struct Text {
     font: FontVec,
     family: String,
-    cache: RefCell<HashMap<Key, Option<Rc<Raster>>>>,
+    cache: RefCell<HashMap<Key, Option<Arc<Raster>>>>,
     /// Text widths are asked for several times per frame (layout, bounds, painting);
     /// kerning lookups make that the slow part for the long hint line.
     widths: RefCell<HashMap<(String, u32), (f32, f32, f32)>>,
@@ -153,7 +153,7 @@ impl Text {
         (w, sf.ascent(), -sf.descent())
     }
 
-    fn raster(&self, id: GlyphId, size: f32, qx: u8, qy: u8) -> Option<Rc<Raster>> {
+    fn raster(&self, id: GlyphId, size: f32, qx: u8, qy: u8) -> Option<Arc<Raster>> {
         let key = (id, size.to_bits(), qx, qy);
         if let Some(r) = self.cache.borrow().get(&key) {
             return r.clone();
@@ -169,7 +169,7 @@ impl Text {
                     coverage[i] = (c.clamp(0.0, 1.0) * 255.0).round() as u8;
                 }
             });
-            Rc::new(Raster { left: b.min.x as i32, top: b.min.y as i32, w, h, coverage })
+            Arc::new(Raster { left: b.min.x as i32, top: b.min.y as i32, w, h, coverage })
         });
         self.cache.borrow_mut().insert(key, raster.clone());
         raster
