@@ -398,7 +398,7 @@ mod tests {
     fn default_toml_parses() {
         let cfg: Config = toml::from_str(DEFAULT_CONFIG_TOML).unwrap();
         cfg.validate().unwrap();
-        assert_eq!(cfg.workflows.len(), 4);
+        assert_eq!(cfg.workflows.len(), 5);
         let t: Vec<Task> = toml::from_str::<toml::Table>(r#"t = ["save", { command = "echo {path}" }]"#)
             .unwrap()["t"]
             .clone()
