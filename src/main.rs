@@ -359,14 +359,23 @@ fn binds_cmd(cfg: &Config, cmd: BindsCmd) -> Result<()> {
                 .collect();
             println!("\n{}", tr!("Сценарии:", "Workflows:"));
             for wf in &cfg.workflows {
-                let status = if let Some((b, _)) = ours.iter().find(|(_, w)| w == &wf.name) {
+                // The workflow may have extra keys of the user's own: show the configured one.
+                let mine: Vec<_> = ours.iter().filter(|(_, w)| w == &wf.name).map(|(b, _)| *b).collect();
+                let wanted = wf.key.as_deref().map(binds::Combo::parse);
+                let main = mine.iter().find(|b| Some(&b.combo) == wanted.as_ref()).or(mine.first());
+                let status = if let Some(b) = main {
+                    let also: String = mine
+                        .iter()
+                        .filter(|o| o.combo != b.combo)
+                        .map(|o| format!("\n  {:<14}   {} {:<11} {}", "", tr!("и", "and"), o.key, short(&o.file)))
+                        .collect();
                     let drift = match &wf.key {
                         Some(k) if binds::Combo::parse(k) != b.combo => {
                             trf!("  (в config.toml указано {}, запусти `niriscreen binds sync`)", "  (config.toml says {}, run `binds sync`)", k)
                         }
                         _ => String::new(),
                     };
-                    format!("✓ {:<16} {}{drift}", b.key, short(&b.file))
+                    format!("✓ {:<16} {}{drift}{also}", b.key, short(&b.file))
                 } else if let Some(k) = &wf.key {
                     let combo = binds::Combo::parse(k);
                     match niri.binds.iter().find(|b| b.combo == combo) {
