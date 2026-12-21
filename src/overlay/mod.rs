@@ -2,16 +2,17 @@
 //! screenshot. The theme file is watched while it is open and repaints live.
 
 pub(crate) mod editor;
+mod bench;
+mod gpu;
 mod handlers;
 mod render;
-
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
 use smithay_client_toolkit::{
-    compositor::CompositorState,
+    compositor::{CompositorState, Region},
     output::OutputState,
     reexports::{
         calloop::{self, EventLoop},
@@ -91,6 +92,11 @@ struct Surf {
     history: VecDeque<(u64, Vec<IRect>)>,
     /// Items (and their bounds) of the last committed frame; None repaints everything.
     painted: Option<(Vec<Item>, Vec<IRect>)>,
+    /// The surface draws on the graphics card; it never goes back to the shm buffers
+    /// (drivers with explicit sync do not allow mixing).
+    canvas: Option<gpu::Canvas>,
+    /// Background (and the screenshot's address) of the last frame shown that way.
+    shown: Option<(gpu::Background, usize)>,
 }
 
 impl Surf {
@@ -129,6 +135,18 @@ impl Stats {
         }
     }
 }
+
+/// A zoom on its way to `target`, moving a bit every frame.
+struct ZoomAnim {
+    idx: usize,
+    /// Screen point (surface-local) that keeps its content.
+    at: (f64, f64),
+    target: f64,
+    last: std::time::Instant,
+}
+
+/// Time constant of the zoom animation, in seconds: most of the way in two of these.
+const ZOOM_EASE: f64 = 0.04;
 
 struct App {
     registry: RegistryState,
@@ -172,6 +190,7 @@ struct App {
     panning: Option<(f64, f64)>,
     /// The zoomed output (surface index) and its view; the others show the picture 1:1.
     zoom: Option<(usize, View)>,
+    zoom_anim: Option<ZoomAnim>,
     drag: Option<(f64, f64)>,
     result: Option<Selection>,
 
@@ -180,6 +199,12 @@ struct App {
     mods: Modifiers,
     fx: FxCache,
     cursor_icon: Option<CursorIcon>,
+    bench: Option<bench::Bench>,
+
+    conn: Connection,
+    gpu: Option<gpu::Gpu>,
+    /// Where the thread starting the graphics card reports; taken once it is started.
+    gpu_tx: Option<calloop::channel::Sender<gpu::Gpu>>,
 }
 
 /// Shows the overlay. `toolbar_on`: the output (by name) whose top the drawing toolbar
@@ -244,12 +269,17 @@ pub fn select(
         screen_cursor: None,
         panning: None,
         zoom: None,
+        zoom_anim: None,
         drag: None,
         result: None,
         editor: None,
         mods: Modifiers::default(),
         fx: FxCache::default(),
         cursor_icon: None,
+        bench: bench::Bench::from_env(),
+        conn: conn.clone(),
+        gpu: None,
+        gpu_tx: None,
     };
     queue.roundtrip(&mut app)?;
     queue.roundtrip(&mut app)?;
@@ -261,7 +291,12 @@ pub fn select(
         let layer = layer_shell.create_layer_surface(&qh, surface, Layer::Overlay, Some("niriscreen"), Some(&output));
         layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
         layer.set_exclusive_zone(-1);
-        layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+        if app.bench.is_some() {
+            // Only something to look at: the keyboard and the mouse stay with the desktop.
+            layer.set_input_region(Some(Region::new(&app.compositor)?.wl_region()));
+        } else {
+            layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+        }
         layer.set_size(0, 0);
         layer.commit();
         app.surfaces.push(Surf {
@@ -278,6 +313,8 @@ pub fn select(
             frame_no: 0,
             history: VecDeque::new(),
             painted: None,
+            canvas: None,
+            shown: None,
         });
     }
     if app.surfaces.is_empty() {
@@ -306,6 +343,29 @@ pub fn select(
     app.reload_tx = Some(tx);
     app.rewatch();
 
+    let (tx, rx) = calloop::channel::channel();
+    event_loop
+        .handle()
+        .insert_source(rx, |ev, _, app: &mut App| {
+            if let calloop::channel::Event::Msg(gpu) = ev {
+                app.gpu = Some(gpu);
+                // Take over the output about to be zoomed now, not on its first step.
+                if let Some(idx) = app.screen_cursor.and_then(|g| app.surface_at(g)) {
+                    app.draw(idx);
+                }
+            }
+        })
+        .map_err(|e| anyhow!("{e}"))?;
+    // `NIRISCREEN_GPU=0` keeps everything on the CPU, to compare or to rule out a driver.
+    if std::env::var("NIRISCREEN_GPU").as_deref() != Ok("0") {
+        app.gpu_tx = Some(tx);
+    }
+
+    if app.bench.is_some() {
+        app.start_gpu();
+        bench::start(&event_loop.handle())?;
+    }
+
     while app.result.is_none() {
         event_loop.dispatch(None, &mut app)?;
     }
@@ -316,6 +376,11 @@ pub fn select(
         s.layer.commit();
     }
     conn.flush()?;
+    if let Some(gpu) = app.gpu.take() {
+        for c in app.surfaces.iter_mut().filter_map(|s| s.canvas.take()) {
+            gpu.release(c);
+        }
+    }
     Ok(result)
 }
 
@@ -406,16 +471,57 @@ impl App {
     /// Zooms by `factor` around screen point `at` (global), on the output under it;
     /// `None` resets the zoom.
     pub(crate) fn zoom_at(&mut self, at: (f64, f64), factor: Option<f64>) {
-        let Some(idx) = self.surface_at(at) else { return };
-        let o = self.output_rect(idx);
-        let new = match factor {
-            None => None,
-            Some(f) => {
-                let v = self.view(idx).zoomed_at((at.0 - o.x, at.1 - o.y), f, o.w, o.h);
-                (!v.is_identity()).then_some((idx, v))
-            }
+        let under = self.surface_at(at);
+        let idx = match factor {
+            None => self.zoom.map(|(idx, _)| idx),
+            Some(_) => under,
         };
-        self.set_zoom(new);
+        let Some(idx) = idx else { return };
+        let o = self.output_rect(idx);
+        let local = if under == Some(idx) { (at.0 - o.x, at.1 - o.y) } else { (o.w / 2.0, o.h / 2.0) };
+        // Notches add up while an earlier one is still moving.
+        let from = self.zoom_anim.as_ref().filter(|a| a.idx == idx).map_or(self.view(idx).z, |a| a.target);
+        let target = factor.map_or(1.0, |f| (from * f).clamp(1.0, render::MAX_ZOOM));
+        let last = std::time::Instant::now() - std::time::Duration::from_millis(4);
+        self.zoom_anim = Some(ZoomAnim { idx, at: local, target, last });
+        self.step_zoom();
+    }
+
+    /// Moves the zoom towards its target by the time since the last step.
+    fn step_zoom(&mut self) {
+        let Some(a) = &mut self.zoom_anim else { return };
+        let now = std::time::Instant::now();
+        let dt = (now - a.last).as_secs_f64().min(0.05);
+        a.last = now;
+        let (idx, at, target) = (a.idx, a.at, a.target);
+        let o = self.output_rect(idx);
+        let v = self.view(idx);
+        let left = target / v.z;
+        let done = left.ln().abs() < 0.004;
+        let v = v.zoomed_at(at, if done { left } else { left.powf(1.0 - (-dt / ZOOM_EASE).exp()) }, o.w, o.h);
+        if done {
+            self.zoom_anim = None;
+        }
+        self.set_zoom((!v.is_identity() && !(done && target == 1.0)).then_some((idx, v)));
+    }
+
+    /// Starts the graphics card up on a thread (once), for smooth zooming.
+    pub(crate) fn start_gpu(&mut self) {
+        let Some(tx) = self.gpu_tx.take() else { return };
+        let conn = self.conn.clone();
+        let debug = self.stats.is_some();
+        std::thread::spawn(move || {
+            let t = std::time::Instant::now();
+            match gpu::Gpu::new(&conn) {
+                Ok(gpu) => {
+                    if debug {
+                        eprintln!("niriscreen: graphics card ready in {:.0} ms", t.elapsed().as_secs_f64() * 1000.0);
+                    }
+                    let _ = tx.send(gpu);
+                }
+                Err(e) => eprintln!("niriscreen: zooming on the CPU: {e:#}"),
+            }
+        });
     }
 
     /// Ctrl + drag: the zoomed picture follows the pointer moving from `from` to `to`
@@ -519,13 +625,14 @@ impl App {
         }
         let (w, h) = (s.width, s.height);
         let full = IRect::new(0, 0, w as i32, h as i32);
+        let on_gpu = self.use_gpu(idx);
 
         // Taken out for the duration of the frame, so the scene can borrow it while the
         // surface state is updated.
         let backdrop = match self.surfaces[idx].backdrop.take() {
             Some(mut b) => {
                 // Zoomed or panned since the last frame: redraw it in place, repaint all.
-                if b.set_view(&self.shot.outputs[self.surfaces[idx].shot], self.view(idx)) {
+                if !on_gpu && b.set_view(&self.shot.outputs[self.surfaces[idx].shot], self.view(idx)) {
                     self.surfaces[idx].invalidate();
                 }
                 b
@@ -555,15 +662,46 @@ impl App {
             edit,
             fx: &self.fx,
             view: self.view(idx),
+            layer_only: on_gpu,
         };
         let t0 = std::time::Instant::now();
-        let items = render::items(&scene);
+        let mut items = render::items(&scene);
+        let reveal = items.iter().find_map(|i| if let Item::Reveal(r) = i { Some(IRect::around(r.rounded(), 0.0)) } else { None });
+        if on_gpu {
+            items.retain(|i| !matches!(i, Item::Reveal(_)));
+        }
 
         let surf = &mut self.surfaces[idx];
         let damage = match &surf.painted {
             None => vec![full],
             Some((prev, prev_bounds)) => render::normalize(&render::damage(&scene, prev, prev_bounds, &items), w, h),
         };
+        if let (true, Some(gpu), Some(canvas)) = (on_gpu, &self.gpu, &mut surf.canvas) {
+            let image = &scene.shot.image;
+            let bg = gpu::Background { view: scene.view, reveal, dim: self.theme.dim };
+            let shown = Some((bg, image.data.as_ptr() as usize));
+            surf.dirty = false;
+            if !damage.is_empty() || surf.shown != shown {
+                for r in &damage {
+                    render::repaint(&scene, &items, *r, canvas.layer.data_mut(), w, h);
+                }
+                let surface = surf.layer.wl_surface();
+                surface.frame(&self.qh, surface.clone());
+                surf.frame_pending = true;
+                if let Err(e) = gpu.show(canvas, image, &bg, &damage) {
+                    eprintln!("niriscreen: drawing on the graphics card: {e:#}");
+                    self.result = Some(Selection::Cancelled);
+                }
+                surf.shown = shown;
+                let bounds = items.iter().map(|i| render::bounds(&scene, i)).collect();
+                surf.painted = Some((items, bounds));
+                if let Some(st) = &mut self.stats {
+                    st.frame(damage.iter().map(IRect::area).sum(), w as i64 * h as i64, t0.elapsed());
+                }
+            }
+            surf.backdrop = Some(backdrop);
+            return;
+        }
         if damage.is_empty() {
             // Nothing moved on this output: no repaint, no commit, no upload.
             surf.dirty = false;
@@ -629,6 +767,33 @@ impl App {
         surf.backdrop = Some(backdrop);
         if let Some(st) = &mut self.stats {
             st.frame(damage.iter().map(IRect::area).sum(), w as i64 * h as i64, t0.elapsed());
+        }
+    }
+
+    /// Whether output `idx` draws on the graphics card: from its first zoom on (or as
+    /// soon as one is likely), once the card is ready. Hands the surface over if need be.
+    fn use_gpu(&mut self, idx: usize) -> bool {
+        let Some(gpu) = &self.gpu else { return false };
+        if self.surfaces[idx].canvas.is_some() {
+            return true;
+        }
+        let under_pointer = self.screen_cursor.and_then(|g| self.surface_at(g)) == Some(idx);
+        if self.view(idx).is_identity() && !(self.mods.ctrl && under_pointer) {
+            return false;
+        }
+        let s = &mut self.surfaces[idx];
+        match gpu.canvas(s.layer.wl_surface(), s.width, s.height) {
+            Ok(c) => {
+                s.canvas = Some(c);
+                s.painted = None;
+                s.history.clear();
+                true
+            }
+            Err(e) => {
+                eprintln!("niriscreen: zooming on the CPU: {e:#}");
+                self.gpu = None;
+                false
+            }
         }
     }
 

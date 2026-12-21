@@ -18,6 +18,15 @@ Before writing a feature that runs per frame or per pointer event:
   path at 1920×1080, `cargo test --release -- --nocapture`), check the numbers, and
   report them. `NIRISCREEN_DEBUG=1` prints frames/s, damaged area and paint time of
   the live overlay. Target: well under 3.5 ms per frame for the whole frame.
+- **Measure what reaches the screen, too.** Paint time says nothing about the compositor
+  uploading the buffer: a full-screen shm frame painted in 1.5 ms still showed at only
+  157 of 280 frames/s. `NIRISCREEN_BENCH=2 niriscreen capture region` zooms the live
+  overlay by itself (no input taken) and prints the real frame rate and the gaps between
+  frames; `2,draw` adds drawings, `2,wheel` turns the wheel; `NIRISCREEN_GPU=0` compares
+  with the CPU path.
+- **Full-screen motion belongs on the graphics card** (`overlay/gpu.rs`): the shader draws
+  the picture, zoom and dimming; the CPU paints only the layer above it
+  (`Scene::layer_only`). Both paths must look the same (`gpu_frames_match_the_cpus`).
 - **Repaint only what changed.** Rendering is damage-tracked (`render::damage`,
   `normalize`, `repaint`). New items need tight `bounds()` and must keep partial
   repaints pixel-identical to a full repaint; add them to the partial-repaint tests.

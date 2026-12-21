@@ -366,6 +366,7 @@ impl KeyboardHandler for App {
         let ctrl_changed = m.ctrl != self.mods.ctrl;
         self.mods = m;
         if ctrl_changed {
+            self.start_gpu(); // a zoom is likely next
             self.update_cursor_icon(conn);
         }
         // Shift / Alt turn a stroke straight or snapped (and back), or a resize
@@ -484,16 +485,30 @@ impl LayerShellHandler for App {
         let Some(idx) = self.surfaces.iter().position(|s| &s.layer == layer) else { return };
         let s = &mut self.surfaces[idx];
         let (w, h) = cfg.new_size;
+        let mut resized = false;
         if (w, h) != (s.width, s.height) {
             s.backdrop = None;
             s.bufs.clear();
             s.painted = None;
+            resized = s.canvas.is_some();
         }
         s.width = w;
         s.height = h;
         s.configured = true;
         s.frame_pending = false;
         s.dirty = true;
+        if let (true, Some(gpu), Some(old)) = (resized, &self.gpu, s.canvas.take()) {
+            gpu.release(old);
+            s.shown = None;
+            match gpu.canvas(smithay_client_toolkit::shell::WaylandSurface::wl_surface(&s.layer), w, h) {
+                Ok(c) => s.canvas = Some(c),
+                Err(e) => {
+                    eprintln!("niriscreen: drawing on the graphics card: {e:#}");
+                    self.result = Some(Selection::Cancelled);
+                    return;
+                }
+            }
+        }
         self.draw(idx);
     }
 }
@@ -502,6 +517,10 @@ impl CompositorHandler for App {
     fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, surface: &wl_surface::WlSurface, _: u32) {
         if let Some(idx) = self.surface_index(surface) {
             self.surfaces[idx].frame_pending = false;
+            self.bench_frame(idx);
+            if self.zoom_anim.as_ref().is_some_and(|a| a.idx == idx) {
+                self.step_zoom();
+            }
             if self.surfaces[idx].dirty {
                 self.draw(idx);
             }

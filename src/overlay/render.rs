@@ -47,7 +47,7 @@ impl IRect {
     }
 
     /// Smallest pixel rect covering `r` grown by `pad` on every side.
-    fn around(r: Rect, pad: f64) -> Self {
+    pub fn around(r: Rect, pad: f64) -> Self {
         let x0 = (r.x - pad).floor() as i32;
         let y0 = (r.y - pad).floor() as i32;
         let x1 = (r.x + r.w + pad).ceil() as i32;
@@ -353,6 +353,9 @@ pub struct Scene<'a> {
     /// and outline are content coordinates; `cursor`, `label_area` and the toolbar are
     /// on the surface.
     pub view: View,
+    /// Paint only what lies above the picture, on a transparent target: the graphics
+    /// card draws the picture, its dimming and the undimmed area ([`super::gpu`]).
+    pub layer_only: bool,
 }
 
 /// What edit mode shows on one surface.
@@ -653,7 +656,9 @@ impl Target<'_> {
 /// Nothing outside the target is drawn.
 pub fn paint_region(s: &Scene, items: &[Item], tg: &mut Target) {
     let region = IRect::new(tg.ox, tg.oy, tg.pm.width() as i32, tg.pm.height() as i32);
-    copy_rect(&s.backdrop.dim, tg, region);
+    if !s.layer_only {
+        copy_rect(&s.backdrop.dim, tg, region);
+    }
     for it in items {
         if bounds(s, it).intersects(&region) {
             paint_item(s, it, tg, region);
@@ -711,6 +716,7 @@ pub fn repaint(s: &Scene, items: &[Item], r: IRect, dst: &mut [u8], w: u32, h: u
 fn paint_item(s: &Scene, item: &Item, tg: &mut Target, region: IRect) {
     let t = s.theme;
     match item {
+        Item::Reveal(_) if s.layer_only => {}
         Item::Reveal(r) => reveal(s, tg, *r, region),
         Item::Selection(r) => {
             outline(tg, *r, t);
@@ -1273,6 +1279,7 @@ mod tests {
             edit: None,
             fx: &fx,
             view: View::IDENTITY,
+            layer_only: false,
         };
         let frames = [
             scene((400.0, 300.0), None),
@@ -1344,6 +1351,7 @@ mod tests {
             edit: None,
             fx: &fx,
             view: View::IDENTITY,
+            layer_only: false,
         };
         let its = items(&s);
         let label = its.iter().find(|i| matches!(i, Item::Label { text, .. } if text.contains('×'))).unwrap();
@@ -1417,6 +1425,7 @@ mod tests {
                 }),
                 fx: &fx,
                 view: View::IDENTITY,
+                layer_only: false,
             }
         };
         let accent = theme.accent;
@@ -1589,6 +1598,7 @@ mod tests {
             }),
             fx: &fx,
             view: View::IDENTITY,
+            layer_only: false,
         };
         let its = items(&scene);
         let mut pm = Pixmap::new(w, h).unwrap();
@@ -1641,6 +1651,7 @@ mod tests {
             }),
             fx: &fx,
             view: View::IDENTITY,
+            layer_only: false,
         };
         let its = items(&scene);
         let pos = |f: &dyn Fn(&Item) -> bool| its.iter().position(|i| f(i)).unwrap();
@@ -1696,6 +1707,7 @@ mod tests {
             }),
             fx: &fx,
             view: View::IDENTITY,
+            layer_only: false,
         };
         let tip = |s: &Scene| {
             items(s)
@@ -1760,6 +1772,7 @@ mod tests {
                     edit: None,
                     fx: &fx,
                     view: View::IDENTITY,
+                    layer_only: false,
                 };
                 let cur = items(&s);
                 let t0 = Instant::now();
@@ -1809,6 +1822,71 @@ mod tests {
 
     /// Damage tracking stays pixel-exact on a zoomed output (selection drawn through the
     /// zoom, crosshair and magnifier at the pointer).
+    /// The graphics card's frames are the CPU's, give or take rounding.
+    #[test]
+    fn gpu_frames_match_the_cpus() {
+        use crate::annotate::Shape;
+        use crate::overlay::{editor::{Editor, PALETTE}, gpu::{Background, Gpu}};
+        let Some(gpu) = Gpu::headless() else {
+            eprintln!("skipped: no usable EGL driver");
+            return;
+        };
+        let shot = shot();
+        let theme = Theme::default();
+        let text = Text::load("sans-serif").unwrap();
+        let fx = FxCache::default();
+        let ed = Editor::new(Rect::new(0.0, 0.0, 1920.0, 1080.0));
+        let red = Color::rgb(255, 0, 0);
+        for z in [1.0, 1.5, 2.5, 7.3] {
+            let view = View::IDENTITY.zoomed_at((700.0, 400.0), z, 1920.0, 1080.0);
+            let backdrop = Backdrop::new(&shot, 1920, 1080, &theme, view);
+            let mut scene = Scene {
+                theme: &theme,
+                text: &text,
+                backdrop: &backdrop,
+                shot: &shot,
+                cursor: Some((900.0, 500.0)),
+                selection: Some(Rect::new(610.0, 340.0, 200.5, 120.25)),
+                hover: None,
+                label_area: Rect::new(0.0, 0.0, 1920.0, 1080.0),
+                magnifier: true,
+                edit: Some(EditView {
+                    annotations: vec![
+                        Annotation { shape: Shape::Marker { pts: vec![(640.0, 350.0), (700.0, 420.0)] }, color: red, size: 12.0 },
+                        Annotation { shape: Shape::Blur { a: (660.0, 380.0), b: (720.0, 430.0) }, color: red, size: 8.0 },
+                        Annotation { shape: Shape::Arrow { a: (650.0, 440.0), b: (790.0, 360.0) }, color: red, size: 3.0 },
+                    ],
+                    typing: None,
+                    toolbar: ToolbarView {
+                        tb: ed.toolbar(),
+                        hover: None,
+                        mode: ed.mode,
+                        swatch: ed.swatch,
+                        swatches: std::iter::once(theme.accent).chain(PALETTE).collect(),
+                        can_undo: false,
+                        can_redo: false,
+                        cursor: None,
+                    },
+                    hint: None,
+                    outline: None,
+                }),
+                fx: &fx,
+                view,
+                layer_only: false,
+            };
+            let its = items(&scene);
+            let cpu = full(&scene, &its);
+            scene.layer_only = true;
+            let layer = full(&scene, &its);
+            let reveal = its.iter().find_map(|i| if let Item::Reveal(r) = i { Some(IRect::around(r.rounded(), 0.0)) } else { None });
+            let shown = gpu.picture(layer, &shot.image, &Background { view, reveal, dim: theme.dim });
+            // Translucent shapes over each other round once more on the CPU path. A zoomed
+            // pixel's edge may fall on the other side of a surface pixel's centre.
+            let off = cpu.data().chunks_exact(4).zip(shown.chunks_exact(4)).filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 3)).count();
+            assert!(off < 1920 * 1080 / 5000, "zoom {z}: {off} pixels differ");
+        }
+    }
+
     #[test]
     fn zoomed_backdrop_is_opaque() {
         // The overlay must hide the desktop: no see-through pixels, dimmed or not.
@@ -1843,6 +1921,7 @@ mod tests {
             edit: None,
             fx: &fx,
             view,
+            layer_only: false,
         };
         let frames = [
             scene((700.0, 400.0), None),
@@ -1921,6 +2000,7 @@ mod tests {
                 }),
                 fx: &fx,
                 view: $view,
+                layer_only: false,
             } } }
             let one = scene!(&flat, View::IDENTITY, 0.0);
             let one_px = full(&one, &items(&one));
