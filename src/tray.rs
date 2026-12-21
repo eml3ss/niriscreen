@@ -251,7 +251,7 @@ impl ksni::Tray for NiriTray {
         );
         items.push(
             StandardItem {
-                label: tr!("Скрыть иконку", "Hide icon").into(),
+                label: tr!("Скрыть иконку из трея", "Hide tray icon").into(),
                 icon_name: "view-conceal-symbolic".into(),
                 activate: Box::new(|_| hide_icon()),
                 ..Default::default()
@@ -278,7 +278,7 @@ fn hide_icon() {
         return;
     }
     spawn(Command::new("notify-send").args(["-a", "niriscreen", "-i", "niriscreen"]).args([
-        tr!("Иконка скрыта", "Icon hidden"),
+        tr!("Иконка в трее скрыта", "Tray icon hidden"),
         tr!(
             "niriscreen работает в фоне. Чтобы вернуть иконку, запусти его ещё раз из меню приложений.",
             "niriscreen keeps running in the background. Start it from the app launcher again to bring the icon back."

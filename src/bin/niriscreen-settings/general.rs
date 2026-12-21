@@ -211,7 +211,7 @@ fn tray_group(ctx: &CtxRef) -> adw::PreferencesGroup {
     group.add(&row);
 
     let row = adw::SwitchRow::builder()
-        .title(tr!("Показывать иконку", "Show the icon"))
+        .title(tr!("Показывать иконку в трее", "Show tray icon"))
         .subtitle(tr!(
             "Без неё niriscreen работает в фоне. Вернуть иконку можно и повторным запуском из меню приложений",
             "Without it niriscreen keeps running in the background. Starting it from the app launcher again also brings the icon back"
