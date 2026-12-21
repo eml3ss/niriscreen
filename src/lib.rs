@@ -13,6 +13,7 @@ pub mod niri;
 pub mod overlay;
 pub mod paths;
 pub mod pipeline;
+pub mod standby;
 pub mod text;
 pub mod theme;
 pub mod tray;

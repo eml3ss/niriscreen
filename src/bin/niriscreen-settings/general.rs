@@ -208,6 +208,18 @@ fn tray_group(ctx: &CtxRef) -> adw::PreferencesGroup {
         }
     });
     group.add(&row);
+
+    let row = adw::SwitchRow::builder()
+        .title(tr!("Быстрый запуск", "Fast start"))
+        .subtitle(tr!("Держит скриншотер наготове, пока работает трей (около 30 МБ памяти)", "Keeps a capture ready while the tray runs (about 30 MB of memory)"))
+        .active(ctx.cfg.borrow().tray.standby)
+        .build();
+    let c = ctx.clone();
+    row.connect_active_notify(move |row| {
+        let on = row.is_active();
+        c.edit(|cfg| cfg.tray.standby = on);
+    });
+    group.add(&row);
     group
 }
 

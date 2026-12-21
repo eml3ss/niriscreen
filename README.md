@@ -94,6 +94,8 @@ C: copy the colour under the cursor · M: magnifier · right click: drop the sel
 
 Zoom: Ctrl + wheel or Ctrl+= / Ctrl+- zoom the frozen picture in and out at the pointer (on the
 monitor under it, up to 32×, crisp pixels from 2×), Ctrl+0 goes back to 1:1. Dragging with Ctrl held moves the zoomed picture around.
+While the tray runs it keeps a capture process ready (`tray.standby`, about 30 MB, no CPU), so the overlay
+opens sooner and has the graphics card at once.
 Zooming and drawing run on the graphics card (EGL, OpenGL ES 3), which starts up when Ctrl goes down or a tool is picked; without a
 usable driver, or with `NIRISCREEN_GPU=0`, the CPU does it. Selecting,
 drawing and the colour picker work on the zoomed picture; the toolbar stays its normal size.

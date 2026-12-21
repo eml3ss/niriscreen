@@ -25,6 +25,10 @@ Before writing a feature that runs per frame or per pointer event:
   frames; `2,draw` adds drawings, `2,wheel` turns the wheel, `2,select`, `2,blur`
   and `2,cut` drag at 1:1; `NIRISCREEN_GPU=0` compares
   with the CPU path.
+- **Startup counts.** From the key to the overlay on screen is about 67 ms with the standby
+  process (`src/standby.rs`, kept by the tray) and 77 without; about 36 of them are the
+  capture itself. Anything slow to start (EGL, fonts) goes into `overlay::Warm` or onto a
+  thread, never in front of the first frame. Everything must still work with no standby.
 - **Full-screen motion belongs on the graphics card** (`overlay/gpu.rs`): the shader draws
   the picture, zoom and dimming; the CPU paints only the layer above it
   (`Scene::layer_only`). Both paths must look the same (`gpu_frames_match_the_cpus`).

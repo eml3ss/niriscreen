@@ -234,6 +234,48 @@ impl Gpu {
         }
     }
 
+    /// The frame `show` would put on screen, in the overlay's BGRA.
+    pub fn picture(&self, layer: Pixmap, shot: &Image, bg: &Background) -> Result<Vec<u8>> {
+        let (w, h) = (layer.width(), layer.height());
+        self.egl.make_current(self.display, None, None, Some(self.context))?;
+        let mut c = self.textures(None, w, h)?;
+        c.layer = layer;
+        let mut out = vec![0; (w * h * 4) as usize];
+        // SAFETY: the context is current; `out` holds exactly the pixels read.
+        unsafe {
+            let gl = &self.gl;
+            let rb = gl.create_renderbuffer().map_err(|e| anyhow!(e))?;
+            let fb = gl.create_framebuffer().map_err(|e| anyhow!(e))?;
+            gl.bind_renderbuffer(glow::RENDERBUFFER, Some(rb));
+            gl.renderbuffer_storage(glow::RENDERBUFFER, glow::RGBA8, w as i32, h as i32);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fb));
+            gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::RENDERBUFFER, Some(rb));
+            self.render(&mut c, shot, bg, &[IRect::new(0, 0, w as i32, h as i32)]);
+            gl.read_pixels(0, 0, w as i32, h as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut out)));
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            gl.delete_framebuffer(fb);
+            gl.delete_renderbuffer(rb);
+            gl.delete_texture(c.shot);
+            gl.delete_texture(c.ui);
+            let e = gl.get_error();
+            if e != glow::NO_ERROR {
+                bail!("GL error {e:#x}");
+            }
+        }
+        // Bottom row first, RGBA → top row first, BGRA.
+        let stride = w as usize * 4;
+        let mut flipped: Vec<u8> = out.chunks_exact(stride).rev().flatten().copied().collect();
+        flipped.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
+        Ok(flipped)
+    }
+
+    /// Draws a tiny frame and looks at it.
+    pub fn works(&self) -> bool {
+        let shot = Image { width: 2, height: 2, data: [10, 90, 200, 255].repeat(4) };
+        let bg = Background { view: View::IDENTITY, reveal: Some(IRect::new(0, 0, 2, 2)), dim: Color { r: 0, g: 0, b: 0, a: 255 } };
+        Pixmap::new(2, 2).and_then(|layer| self.picture(layer, &shot, &bg).ok()).is_some_and(|p| p == shot.data)
+    }
+
     /// Lets go of the window (before its `wl_surface` goes away).
     pub fn release(&self, c: Canvas) {
         let _ = self.egl.make_current(self.display, None, None, None);
@@ -265,31 +307,6 @@ pub(super) mod tests {
                     .ok()?;
                 Gpu::on(egl, display, egl::PBUFFER_BIT, None).map_err(|e| eprintln!("{e:#}")).ok()
             }
-        }
-
-        /// The frame `show` would put on screen, in the overlay's BGRA.
-        pub fn picture(&self, layer: Pixmap, shot: &Image, bg: &Background) -> Vec<u8> {
-            let (w, h) = (layer.width(), layer.height());
-            self.egl.make_current(self.display, None, None, Some(self.context)).unwrap();
-            let mut c = self.textures(None, w, h).unwrap();
-            c.layer = layer;
-            let mut out = vec![0; (w * h * 4) as usize];
-            unsafe {
-                let gl = &self.gl;
-                let rb = gl.create_renderbuffer().unwrap();
-                gl.bind_renderbuffer(glow::RENDERBUFFER, Some(rb));
-                gl.renderbuffer_storage(glow::RENDERBUFFER, glow::RGBA8, w as i32, h as i32);
-                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(gl.create_framebuffer().unwrap()));
-                gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::RENDERBUFFER, Some(rb));
-                self.render(&mut c, shot, bg, &[IRect::new(0, 0, w as i32, h as i32)]);
-                gl.read_pixels(0, 0, w as i32, h as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut out)));
-                assert_eq!(gl.get_error(), glow::NO_ERROR);
-            }
-            // Bottom row first, RGBA → top row first, BGRA.
-            let stride = w as usize * 4;
-            let mut flipped: Vec<u8> = out.chunks_exact(stride).rev().flatten().copied().collect();
-            flipped.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
-            flipped
         }
     }
 }

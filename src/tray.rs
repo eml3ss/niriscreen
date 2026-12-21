@@ -1,6 +1,7 @@
 //! Tray icon (StatusNotifierItem over D-Bus, no GTK).
 //!
-//! The only resident part of niriscreen, kept deliberately small: it draws the icon,
+//! The resident part of niriscreen, kept deliberately small (besides the capture process
+//! it keeps ready, see [`crate::standby`]): it draws the icon,
 //! builds the menu, and launches everything else as child processes — captures
 //! (`niriscreen run …`) and the settings window (`niriscreen-settings`, a separate
 //! binary that exits when its window closes). It watches config.toml, so menu labels and
@@ -17,7 +18,7 @@ use ksni::menu::{MenuItem, StandardItem, SubMenu};
 
 use crate::config::{CaptureKind, Config};
 use crate::theme::watch;
-use crate::{i18n, icon, paths, pipeline, tr};
+use crate::{i18n, icon, paths, pipeline, standby, tr};
 
 /// Captures from the menu wait this long, so the closing menu is not in the frozen frame.
 const MENU_DELAY: &str = "0.35";
@@ -32,6 +33,7 @@ struct NiriTray {
 pub fn run() -> Result<()> {
     let _lock = single_instance()?;
     let cfg = Config::load()?;
+    let standby = standby::Keeper::start(self_exe, cfg.tray.standby);
     let tray = NiriTray { icons: icons(), cfg, recent: Vec::new() };
     let handle = tray.spawn().map_err(|e| anyhow!("{}: {e}", tr!("трей недоступен", "tray unavailable")))?;
 
@@ -55,6 +57,7 @@ pub fn run() -> Result<()> {
 
         let Ok(cfg) = Config::load() else { continue };
         i18n::init(cfg.language);
+        standby.set_wanted(cfg.tray.standby);
         if handle.update(|t| t.cfg = cfg).is_none() {
             return Ok(()); // service gone
         }

@@ -56,6 +56,9 @@ pub struct CaptureConfig {
 pub struct TrayConfig {
     /// Start the tray icon with niri (`spawn-at-startup`, written by `binds sync`).
     pub autostart: bool,
+    /// Keep a capture process ready (about 30 MB), so the overlay opens sooner and draws
+    /// on the graphics card at once.
+    pub standby: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -176,7 +179,7 @@ impl Default for Config {
             history: true,
             capture: CaptureConfig::default(),
             niri: NiriConfig::default(),
-            tray: TrayConfig { autostart: true },
+            tray: TrayConfig::default(),
             workflows: vec![
                 wf("region", "Print", CaptureKind::Region),
                 wf("screen", "Shift+Print", CaptureKind::Screen),
@@ -204,7 +207,7 @@ impl Default for CaptureConfig {
 
 impl Default for TrayConfig {
     fn default() -> Self {
-        Self { autostart: true }
+        Self { autostart: true, standby: true }
     }
 }
 
@@ -307,6 +310,7 @@ override_conflicts = false   # true: take over keys niri already binds (e.g. sto
 
 [tray]
 autostart = true         # `binds sync` adds spawn-at-startup "niriscreen" "tray"
+standby = true           # keep a capture process ready (~30 MB) for a faster start
 
 # capture: region | screen | all | window | last-region
 # tasks:   "save" | "clipboard" | "clipboard-path" | "notify" | { command = "… {path} …" }

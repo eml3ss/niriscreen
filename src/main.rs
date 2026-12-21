@@ -12,7 +12,7 @@ use niriscreen::geometry::Rect;
 use niriscreen::niri::binds::{self, IncludeState, NiriConfig, SyncNote};
 use niriscreen::overlay::{self, Selection};
 use niriscreen::theme::{self, Theme};
-use niriscreen::{desktop, i18n, icon, niri, paths, pipeline, tr, tray, trf};
+use niriscreen::{desktop, i18n, icon, niri, paths, pipeline, standby, tr, tray, trf};
 
 /// Screenshot tool for niri.
 #[derive(Parser)]
@@ -40,7 +40,7 @@ enum Cmd {
         #[arg(short, long, default_value_t = 0.0)]
         delay: f64,
     },
-    /// Tray icon (the only resident process; started by niri when tray.autostart is on).
+    /// Tray icon (the resident process; started by niri when tray.autostart is on).
     Tray,
     /// What the launcher shortcut runs: start the tray, or open the settings if it runs.
     Launch,
@@ -61,6 +61,10 @@ enum Cmd {
         #[arg(short, default_value_t = 10)]
         n: usize,
     },
+    /// Waits, ready, to do one capture for a `run` or `capture` (internal: the tray keeps
+    /// one running when tray.standby is on).
+    #[command(hide = true)]
+    Standby,
     /// Notification for a saved capture with its buttons (internal:
     /// stays until the notification is closed, to act on the click).
     #[command(hide = true)]
@@ -132,10 +136,11 @@ fn real_main(cli: Cli) -> Result<()> {
     i18n::init(cfg.language);
     match cli.cmd {
         Cmd::Run { workflow, delay } => {
-            let wf = cfg.workflow(&workflow)?.clone();
-            capture_and_process(&cfg, &wf.name, wf.capture, &wf.tasks, delay)
+            let kind = cfg.workflow(&workflow)?.capture;
+            capture(&cfg, &Cmd::Run { workflow, delay }, kind, cli.config.as_deref())
         }
-        Cmd::Capture { kind, delay } => capture_and_process(&cfg, kind.id(), kind, &cfg.capture.default_tasks, delay),
+        Cmd::Capture { kind, delay } => capture(&cfg, &Cmd::Capture { kind, delay }, kind, cli.config.as_deref()),
+        Cmd::Standby => standby_main(),
         Cmd::Tray => tray::run(),
         Cmd::Launch => {
             if tray::is_running() {
@@ -163,7 +168,53 @@ fn real_main(cli: Cli) -> Result<()> {
     }
 }
 
-fn capture_and_process(cfg: &Config, workflow: &str, kind: CaptureKind, tasks: &[Task], delay: f64) -> Result<()> {
+/// Runs a capture command, in the process the tray keeps ready if there is one. Only
+/// region captures gain from it: the others show no overlay.
+fn capture(cfg: &Config, cmd: &Cmd, kind: CaptureKind, config: Option<&std::path::Path>) -> Result<()> {
+    // The other process has its own working directory.
+    let portable = config.is_none_or(|p| p.is_absolute());
+    let delegated = if kind == CaptureKind::Region && portable { standby::delegate() } else { None };
+    let out = match delegated {
+        Some(result) => result?,
+        None => run_capture(cfg, cmd, None)?,
+    };
+    if let Some(out) = out {
+        println!("{out}");
+    }
+    Ok(())
+}
+
+/// `Run` or `Capture`; returns what to print.
+fn run_capture(cfg: &Config, cmd: &Cmd, warm: Option<overlay::Warm>) -> Result<Option<String>> {
+    match cmd {
+        Cmd::Run { workflow, delay } => {
+            let wf = cfg.workflow(workflow)?;
+            capture_and_process(cfg, &wf.name, wf.capture, &wf.tasks, *delay, warm)
+        }
+        Cmd::Capture { kind, delay } => capture_and_process(cfg, kind.id(), *kind, &cfg.capture.default_tasks, *delay, warm),
+        _ => anyhow::bail!("not a capture command"),
+    }
+}
+
+fn standby_main() -> Result<()> {
+    standby::check_caller()?;
+    let Some((request, warm)) = standby::wait()? else { return Ok(()) };
+    let run = || {
+        let cli = Cli::try_parse_from(&request.args)?;
+        // Read now, not when the waiting began: it may have been edited since.
+        let cfg = match &cli.config {
+            Some(p) => Config::load_from(p)?,
+            None => Config::load()?,
+        };
+        i18n::init(cfg.language);
+        run_capture(&cfg, &cli.cmd, Some(warm))
+    };
+    let result = run();
+    request.reply(result);
+    Ok(())
+}
+
+fn capture_and_process(cfg: &Config, workflow: &str, kind: CaptureKind, tasks: &[Task], delay: f64, mut warm: Option<overlay::Warm>) -> Result<Option<String>> {
     if delay > 0.0 {
         std::thread::sleep(Duration::from_secs_f64(delay));
     }
@@ -172,7 +223,7 @@ fn capture_and_process(cfg: &Config, workflow: &str, kind: CaptureKind, tasks: &
     let image = match kind {
         CaptureKind::Region => {
             let theme_path = cfg.theme_path();
-            let preloaded = overlay::preload(&theme_path);
+            let preloaded = overlay::preload(&theme_path, warm.as_mut().and_then(|w| w.take_text()));
             // Window list first: hovering a window in the overlay snaps to it.
             let windows = if cfg.capture.window_snap {
                 niri::ipc::visible_windows().unwrap_or_else(|e| {
@@ -192,7 +243,7 @@ fn capture_and_process(cfg: &Config, workflow: &str, kind: CaptureKind, tasks: &
             };
             // The drawing toolbar starts on the focused output.
             let toolbar_on = cfg.capture.editor.then(|| niri::ipc::focused_output().ok());
-            match overlay::select(plain.clone(), with_cursor.clone(), show_cursor, windows, &theme_path, preloaded, toolbar_on)? {
+            match overlay::select(plain.clone(), with_cursor.clone(), show_cursor, windows, &theme_path, preloaded, toolbar_on, warm)? {
                 Selection::Area { rect, annotations, cursor } => {
                     let shot = match with_cursor {
                         Some(with) if cursor => with,
@@ -221,10 +272,9 @@ fn capture_and_process(cfg: &Config, workflow: &str, kind: CaptureKind, tasks: &
                     let _ = Command::new("notify-send")
                         .args(["-a", "niriscreen", tr!("Цвет скопирован", "Colour copied"), &hex])
                         .status();
-                    println!("{hex}");
-                    return Ok(());
+                    return Ok(Some(hex));
                 }
-                Selection::Cancelled => return Ok(()),
+                Selection::Cancelled => return Ok(None),
             }
         }
         CaptureKind::Screen => {
@@ -255,10 +305,7 @@ fn capture_and_process(cfg: &Config, workflow: &str, kind: CaptureKind, tasks: &
     };
 
     let outcome = pipeline::run(cfg, workflow, &image, tasks)?;
-    if let Some(p) = outcome.path {
-        println!("{}", p.display());
-    }
-    Ok(())
+    Ok(outcome.path.map(|p| p.display().to_string()))
 }
 
 fn theme_cmd(cfg: &Config, cmd: ThemeCmd) -> Result<()> {

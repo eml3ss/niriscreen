@@ -149,6 +149,11 @@ impl App {
     pub(super) fn bench_frame(&mut self, idx: usize) {
         if let (Some(b), 0) = (&mut self.bench, idx) {
             let now = Instant::now();
+            if b.last.is_none() {
+                // Wall clock, to compare with when the command was started.
+                let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+                eprintln!("niriscreen bench: on screen at {:.4}", at.as_secs_f64());
+            }
             if let (Some(_), Some(last)) = (b.start, b.last.replace(now)) {
                 if last > b.start.unwrap_or(now) {
                     b.gaps.push((now - last).as_secs_f64() * 1000.0);

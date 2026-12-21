@@ -207,15 +207,40 @@ struct App {
     gpu_tx: Option<calloop::channel::Sender<gpu::Gpu>>,
 }
 
-/// Loads the theme and its font on a thread: started before the capture, they are ready
-/// by the time the overlay needs them.
-pub fn preload(theme_path: &Path) -> std::thread::JoinHandle<Result<(Theme, Text)>> {
+/// What takes time to start, ready before it is needed (see [`crate::standby`]).
+pub struct Warm {
+    pub(crate) conn: Connection,
+    gpu: Option<gpu::Gpu>,
+    text: Option<Text>,
+}
+
+impl Warm {
+    pub fn new() -> Result<Warm> {
+        let conn = Connection::connect_to_env().context("connecting to Wayland")?;
+        let gpu = gpu::Gpu::new(&conn).map_err(|e| eprintln!("niriscreen: drawing on the CPU: {e:#}")).ok();
+        let theme = crate::config::Config::load().map(|c| c.theme_path()).and_then(|p| Theme::load(&p)).unwrap_or_default();
+        let text = Text::load(&theme.font.family)?;
+        text.bold();
+        Ok(Warm { conn, gpu, text: Some(text) })
+    }
+
+    pub fn take_text(&mut self) -> Option<Text> {
+        self.text.take()
+    }
+}
+
+/// Loads the theme and its font (unless it is `loaded` already) on a thread: started
+/// before the capture, they are ready by the time the overlay needs them.
+pub fn preload(theme_path: &Path, loaded: Option<Text>) -> std::thread::JoinHandle<Result<(Theme, Text)>> {
     let path = theme_path.to_path_buf();
     std::thread::spawn(move || {
         let theme = Theme::load(&path).unwrap_or_else(|e| {
             eprintln!("niriscreen: {e:#}; using the default theme");
             Theme::default()
         });
+        if let Some(text) = loaded.filter(|t| t.family() == theme.font.family) {
+            return Ok((theme, text));
+        }
         let text = Text::load(&theme.font.family)?;
         text.bold(); // the toolbar's Text and Step tools; another font lookup
         Ok((theme, text))
@@ -235,11 +260,16 @@ pub fn select(
     theme_path: &Path,
     preloaded: std::thread::JoinHandle<Result<(Theme, Text)>>,
     toolbar_on: Option<Option<String>>,
+    warm: Option<Warm>,
 ) -> Result<Selection> {
     let show_cursor = show_cursor && with_cursor.is_some();
     let (theme, text) = preloaded.join().map_err(|_| anyhow!("loading the theme failed"))??;
 
-    let conn = Connection::connect_to_env().context("connecting to Wayland")?;
+    let (conn, gpu) = match warm {
+        // The card may have lost its memory while waiting (a suspend): look before using it.
+        Some(w) => (w.conn, w.gpu.filter(|g| g.works())),
+        None => (Connection::connect_to_env().context("connecting to Wayland")?, None),
+    };
     let (globals, mut queue) = registry_queue_init::<App>(&conn)?;
     let qh = queue.handle();
     let compositor = CompositorState::bind(&globals, &qh).context("no wl_compositor")?;
@@ -290,7 +320,7 @@ pub fn select(
         cursor_icon: None,
         bench: bench::Bench::from_env(),
         conn: conn.clone(),
-        gpu: None,
+        gpu,
         gpu_tx: None,
     };
     queue.roundtrip(&mut app)?;
@@ -369,7 +399,7 @@ pub fn select(
         })
         .map_err(|e| anyhow!("{e}"))?;
     // `NIRISCREEN_GPU=0` keeps everything on the CPU, to compare or to rule out a driver.
-    if std::env::var("NIRISCREEN_GPU").as_deref() != Ok("0") {
+    if app.gpu.is_none() && std::env::var("NIRISCREEN_GPU").as_deref() != Ok("0") {
         app.gpu_tx = Some(tx);
     }
 

@@ -1831,6 +1831,7 @@ mod tests {
             eprintln!("skipped: no usable EGL driver");
             return;
         };
+        assert!(gpu.works());
         let shot = shot();
         let theme = Theme::default();
         let text = Text::load("sans-serif").unwrap();
@@ -1879,7 +1880,7 @@ mod tests {
             scene.layer_only = true;
             let layer = full(&scene, &its);
             let reveal = its.iter().find_map(|i| if let Item::Reveal(r) = i { Some(IRect::around(r.rounded(), 0.0)) } else { None });
-            let shown = gpu.picture(layer, &shot.image, &Background { view, reveal, dim: theme.dim });
+            let shown = gpu.picture(layer, &shot.image, &Background { view, reveal, dim: theme.dim }).unwrap();
             // Translucent shapes over each other round once more on the CPU path. A zoomed
             // pixel's edge may fall on the other side of a surface pixel's centre.
             let off = cpu.data().chunks_exact(4).zip(shown.chunks_exact(4)).filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 3)).count();
