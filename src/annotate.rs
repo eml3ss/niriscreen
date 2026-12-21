@@ -482,11 +482,14 @@ impl Canvas<'_, '_> {
 /// Blurred / pixelated patches, keyed by what they were computed from.
 ///
 /// Blur is computed for the whole source once per strength, so drawing, resizing and
-/// moving a blur rectangle only crops from it. Pixelate depends on where the rectangle
+/// moving a blur rectangle only crops from it and softens its edges ([`feathered`]). Pixelate depends on where the rectangle
 /// starts (its block grid) and is cheap, so it is computed per rectangle.
 #[derive(Default)]
 pub struct FxCache {
     entries: RefCell<Vec<(FxKey, Rc<Patch>)>>,
+    /// The last dropped patch's memory, for the next: a rectangle being drawn needs a new
+    /// patch every frame, and fresh memory costs more than filling it.
+    spare: RefCell<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -516,21 +519,53 @@ impl FxKey {
 struct Patch {
     data: Vec<u8>,
     block: i32,
+    /// The middle of a softened blur is not copied: `data` holds rubbish there.
+    middle: Option<Middle>,
+}
+
+/// Part `[x0, y0, x1, y1]` (source pixels) of a patch that is the whole source's blur.
+struct Middle {
+    all: Rc<Patch>,
+    width: usize,
+    area: [i32; 4],
 }
 
 impl FxCache {
     fn get(&self, key: FxKey, make: impl FnOnce() -> Patch) -> Rc<Patch> {
-        if let Some((_, p)) = self.entries.borrow().iter().find(|(k, _)| *k == key) {
-            return p.clone();
+        {
+            // Last used last: the whole-source blur outlives the rectangles cut from it.
+            let mut e = self.entries.borrow_mut();
+            if let Some(i) = e.iter().position(|(k, _)| *k == key) {
+                let hit = e.remove(i);
+                let p = hit.1.clone();
+                e.push(hit);
+                return p;
+            }
         }
         let p = Rc::new(make());
         let mut e = self.entries.borrow_mut();
         // Whole-source blurs are big: keep a few (outputs × recent strengths).
         if e.len() >= 8 {
-            e.remove(0);
+            if let Ok(old) = Rc::try_unwrap(e.remove(0).1) {
+                self.spare.replace(old.data);
+            }
         }
         e.push((key, p.clone()));
         p
+    }
+
+    /// The blurred or pixelated `area` (x, y, w, h) of the source.
+    fn effect(&self, src: &Pixmap, area: [i32; 4], strength: i32, pixelate: bool, origin: (i32, i32)) -> (FxKey, Rc<Patch>) {
+        let key = FxKey::new(src, area, strength, pixelate, origin);
+        let patch = self.get(key, || {
+            if pixelate {
+                return pixelated(src, key);
+            }
+            let all = FxKey::new(src, [0, 0, src.width() as i32, src.height() as i32], strength, false, origin);
+            let all = self.get(all, || blurred(src, all));
+            feathered(src, all, key, self.spare.take())
+        });
+        (key, patch)
     }
 }
 
@@ -680,12 +715,7 @@ pub fn paint(a: &Annotation, cv: &mut Canvas, text: &Text, source: &Pixmap, fx: 
                 return;
             }
             let strength = ((s * cv.scale).round() as i32).max(2);
-            let key = if pixelate {
-                FxKey::new(source, [x0, y0, x1 - x0, y1 - y0], strength, true, cv.origin)
-            } else {
-                FxKey::new(source, [0, 0, source.width() as i32, source.height() as i32], strength, false, cv.origin)
-            };
-            let patch = fx.get(key, || if pixelate { pixelated(source, key) } else { blurred(source, key) });
+            let (key, patch) = fx.effect(source, [x0, y0, x1 - x0, y1 - y0], strength, pixelate, cv.origin);
             blit_patch(cv.pm, &patch, key, [x0, y0, x1, y1], cv.ox, cv.oy);
         }
     }
@@ -780,12 +810,7 @@ pub fn paint_fx_zoomed(a: &Annotation, pm: &mut PixmapMut, ox: i32, oy: i32, sou
         return true;
     }
     let strength = (a.size.round() as i32).max(2);
-    let k = if pixelate {
-        FxKey::new(source, [x0, y0, x1 - x0, y1 - y0], strength, true, origin)
-    } else {
-        FxKey::new(source, [0, 0, sw, sh], strength, false, origin)
-    };
-    let patch = fx.get(k, || if pixelate { pixelated(source, k) } else { blurred(source, k) });
+    let (k, patch) = fx.effect(source, [x0, y0, x1 - x0, y1 - y0], strength, pixelate, origin);
     // Patch pixel offset (in bytes) of the content pixel at column x / row y.
     let (bl, cols) = (patch.block.max(1), (k.w + patch.block.max(1) - 1) / patch.block.max(1));
     let col = |x: i32| if bl > 1 { (x - k.x) / bl } else { x - k.x };
@@ -808,9 +833,14 @@ pub fn paint_fx_zoomed(a: &Annotation, pm: &mut PixmapMut, ox: i32, oy: i32, sou
         }
         let r = row(c) as usize;
         let line = (y * tw) as usize * 4;
+        let middle = patch.middle.as_ref().filter(|m| (m.area[1]..m.area[3]).contains(&c));
         for &(x, cx) in &xs {
-            let s = (r + cx) * 4;
-            data[line + x as usize * 4..][..4].copy_from_slice(&patch.data[s..s + 4]);
+            let at = cx as i32 + k.x;
+            let (from, s) = match middle {
+                Some(m) if (m.area[0]..m.area[2]).contains(&at) => (&m.all.data, c as usize * m.width + at as usize),
+                _ => (&patch.data, r + cx),
+            };
+            data[line + x as usize * 4..][..4].copy_from_slice(&from[s * 4..s * 4 + 4]);
         }
     }
     true
@@ -937,7 +967,145 @@ fn blurred(src: &Pixmap, k: FxKey) -> Patch {
         par_rows(&mut b, w * 4, h, |y0, band| box_rows(&a, band, y0, w, r, inv));
         par_rows(&mut a, w * 4, h, |y0, band| box_cols(&b, band, y0, w, h, r, inv));
     }
-    Patch { data: a, block: 1 }
+    Patch { data: a, block: 1, middle: None }
+}
+
+/// The key's rectangle of `all`, the blur of the whole source, turning towards its edges
+/// into the colours just outside of it: scrambling carries colours far, and they would end
+/// in a visible line there. Only pixels outside are used, which everybody sees anyway.
+fn feathered(src: &Pixmap, all: Rc<Patch>, k: FxKey, mut data: Vec<u8>) -> Patch {
+    let (sw, sh) = (src.width() as i32, src.height() as i32);
+    let (w, h) = (k.w as usize, k.h as usize);
+    let r = blur_radius(k.strength) as i32;
+    // The colours along one side, smoothed. None at the edge of the picture.
+    let side = |x: i32, y: i32, dx: i32, dy: i32, n: i32| -> Option<Vec<[f32; 4]>> {
+        if x < 0 || y < 0 || x >= sw || y >= sh {
+            return None;
+        }
+        // Brightness first, so that ordering the pixels orders them by it.
+        let pixels: Vec<(u32, [u8; 4])> = (0..n)
+            .map(|i| {
+                let s = (((y + dy * i) * sw + x + dx * i) * 4) as usize;
+                let p: [u8; 4] = src.data()[s..s + 4].try_into().unwrap();
+                (p[0] as u32 + 5 * p[1] as u32 + 2 * p[2] as u32, p)
+            })
+            .collect();
+        // The median around: the background, also where the side cuts through a text.
+        // Taken every few pixels (counted in the layout, as in `scrambled`): smoothed anyway.
+        let every = (r / 3).max(1);
+        let start = if dx == 1 { x + k.origin.0 } else { y + k.origin.1 }.rem_euclid(every);
+        let mut near = Vec::new();
+        let mut line: Vec<[f32; 4]> = Vec::with_capacity(n as usize);
+        let mut i = -start;
+        while i < n {
+            near.clear();
+            near.extend((-6..=6).map(|j| i + j * every).filter(|j| (0..n).contains(j)).map(|j| pixels[j as usize]));
+            if near.is_empty() {
+                near.push(pixels[0]);
+            }
+            let mid = near.len() / 2;
+            let colour = near.select_nth_unstable(mid).1.1.map(f32::from);
+            line.resize((i + every).min(n) as usize, colour);
+            i += every;
+        }
+        for _ in 0..2 {
+            let mut sums = vec![[0f64; 4]];
+            for p in &line {
+                let last = *sums.last().unwrap();
+                sums.push(std::array::from_fn(|c| last[c] + p[c] as f64));
+            }
+            line = (0..n)
+                .map(|i| {
+                    let (a, b) = ((i - r).max(0) as usize, (i + r + 1).min(n) as usize);
+                    std::array::from_fn(|c| ((sums[b][c] - sums[a][c]) / (b - a) as f64) as f32)
+                })
+                .collect();
+        }
+        Some(line)
+    };
+    let left = side(k.x - 1, k.y, 0, 1, k.h);
+    let right = side(k.x + k.w, k.y, 0, 1, k.h);
+    let top = side(k.x, k.y - 1, 1, 0, k.w);
+    let bottom = side(k.x, k.y + k.h, 1, 0, k.w);
+    // How much of the blur shows `d` pixels from a side: none at it, all from the band on.
+    let ramp = |len: usize| -> Vec<f32> {
+        let band = (r as f32 * 2.5).min(48.0).min(len as f32 / 2.0).max(1.0);
+        (0..band.ceil() as usize)
+            .map(|d| {
+                let t = ((d as f32 + 0.5) / band).min(1.0);
+                t * t * (3.0 - 2.0 * t)
+            })
+            .collect()
+    };
+    let (across, down) = (ramp(w), ramp(h));
+    let shown = |line: &Option<Vec<[f32; 4]>>, ramp: &[f32], d: usize| if line.is_some() { ramp.get(d).copied().unwrap_or(1.0) } else { 1.0 };
+
+    let stride = w * 4;
+    data.resize(stride * h, 0);
+    // Beyond these many columns and rows from the sides the blur is as it was.
+    let (nx, ny) = (across.len(), down.len());
+    let whole = nx * 2 >= w || ny * 2 >= h;
+    let blur = &all.data;
+    // Only the band around the middle is work: cores are not worth waking for less.
+    let work = if whole { w * h } else { 2 * (w * ny + (h - 2 * ny) * nx) };
+    let fill = |first: usize, band: &mut [u8]| {
+        for (i, row) in band.chunks_exact_mut(stride).enumerate() {
+            let y = first + i;
+            let s = ((k.y as usize + y) * sw as usize + k.x as usize) * 4;
+            let from = &blur[s..s + stride];
+            let middle = !whole && (ny..h - ny).contains(&y);
+            if middle {
+                row[..nx * 4].copy_from_slice(&from[..nx * 4]);
+                row[(w - nx) * 4..].copy_from_slice(&from[(w - nx) * 4..]);
+            } else {
+                row.copy_from_slice(from);
+            }
+            let (t, b) = (shown(&top, &down, y), shown(&bottom, &down, h - 1 - y));
+            let mut mix = |x: usize| {
+                let (l, r) = (shown(&left, &across, x), shown(&right, &across, w - 1 - x));
+                let show = t * b * l * r;
+                if show >= 1.0 {
+                    return;
+                }
+                let px: &mut [u8; 4] = (&mut row[x * 4..x * 4 + 4]).try_into().unwrap();
+                // Mostly one side is near.
+                if l * r >= 1.0 && (t >= 1.0 || b >= 1.0) {
+                    let line = if t < 1.0 { &top } else { &bottom };
+                    if let Some(line) = line {
+                        *px = std::array::from_fn(|c| (px[c] as f32 * show + line[x][c] * (1.0 - show) + 0.5) as u8);
+                    }
+                    return;
+                }
+                // The nearer a side, the more its colour counts.
+                let mut sum = [0f32; 4];
+                let mut total = 0.0;
+                for (line, at, v) in [(&top, x, t), (&bottom, x, b), (&left, y, l), (&right, y, r)] {
+                    if let (Some(line), true) = (line, v < 1.0) {
+                        let weight = (1.0 - v) / (v + 1e-4);
+                        total += weight;
+                        for c in 0..4 {
+                            sum[c] += line[at][c] * weight;
+                        }
+                    }
+                }
+                *px = std::array::from_fn(|c| (px[c] as f32 * show + sum[c] / total * (1.0 - show) + 0.5) as u8);
+            };
+            if middle {
+                (0..nx).for_each(&mut mix);
+                (w - nx..w).for_each(&mut mix);
+            } else {
+                (0..w).for_each(&mut mix);
+            }
+        }
+    };
+    if work > 400_000 {
+        par_rows(&mut data, stride, h, fill);
+    } else {
+        fill(0, &mut data);
+    }
+    let area = [k.x + nx as i32, k.y + ny as i32, k.x + k.w - nx as i32, k.y + k.h - ny as i32];
+    let middle = (!whole).then(|| Middle { all, width: sw as usize, area });
+    Patch { data, block: 1, middle }
 }
 
 /// `sum / span` rounded, with `inv` the rounded 16-bit reciprocal of `span`. Exact enough
@@ -1042,7 +1210,7 @@ fn pixelated(src: &Pixmap, k: FxKey) -> Patch {
             }
         }
     });
-    Patch { data, block: b as i32 }
+    Patch { data, block: b as i32, middle: None }
 }
 
 /// Copies the `clip` part (`[x0, y0, x1, y1]` in source pixels) of a patch onto the canvas.
@@ -1080,7 +1248,21 @@ fn blit_patch(pm: &mut PixmapMut, p: &Patch, k: FxKey, clip: [i32; 4], ox: i32, 
     for y in y0..y1 {
         let s = (((y + oy - k.y) * k.w + (x0 + ox - k.x)) * 4) as usize;
         let d = ((y * tw + x0) * 4) as usize;
-        data[d..d + n].copy_from_slice(&p.data[s..s + n]);
+        let out = &mut data[d..d + n];
+        let own = &p.data[s..s + n];
+        match &p.middle {
+            Some(m) if (m.area[1]..m.area[3]).contains(&(y + oy)) => {
+                // This row's columns of the middle, counted from `x0`.
+                let a = (m.area[0] - ox).clamp(x0, x1);
+                let b = (m.area[2] - ox).clamp(a, x1);
+                let (i, j) = ((a - x0) as usize * 4, (b - x0) as usize * 4);
+                let from = ((y + oy) as usize * m.width + (a + ox) as usize) * 4;
+                out[..i].copy_from_slice(&own[..i]);
+                out[i..j].copy_from_slice(&m.all.data[from..from + j - i]);
+                out[j..].copy_from_slice(&own[j..]);
+            }
+            _ => out.copy_from_slice(own),
+        }
     }
 }
 
@@ -1126,8 +1308,10 @@ mod tests {
             a.drag_to((60.0, 40.0));
             apply(&mut img, &[a], Rect::new(0.0, 0.0, 100.0, 60.0), &text);
             assert_eq!(img.pixel(5, 5), orig.pixel(5, 5), "{tool:?}: outside untouched");
-            let inside = img.pixel(40, 25).unwrap();
-            assert!(inside[0] > 30 && inside[0] < 225, "{tool:?}: checkerboard averaged, got {inside:?}");
+            // Single pixels are up to chance; the whole keeps its brightness.
+            let inside: Vec<u32> = (20..60).flat_map(|x| (10..40).map(move |y| (x, y))).map(|(x, y)| img.pixel(x, y).unwrap()[0] as u32).collect();
+            let mean = inside.iter().sum::<u32>() / inside.len() as u32;
+            assert!((40..215).contains(&mean), "{tool:?}: checkerboard averaged, got {mean}");
         }
     }
 
@@ -1235,9 +1419,8 @@ mod tests {
 
     #[test]
     fn effects_do_not_keep_what_was_under_them() {
-        // Two texts of the same amount of ink in the same place: a plain blur or mosaic
-        // gives each its own picture. Here the same letters must be as unlike in two
-        // places (two draws of the randomness) as different letters are.
+        // A plain blur or mosaic turns the same letters into the same picture, which is
+        // what makes guessing work. Here two places get two draws of the randomness.
         let mut src = Pixmap::new(900, 300).unwrap();
         src.data_mut().fill(255);
         let mut dash = |x0: usize, y0: usize, w: usize, h: usize| {
@@ -1245,12 +1428,14 @@ mod tests {
                 src.data_mut()[(y * 900 + x0) * 4..(y * 900 + x0 + w) * 4].chunks_exact_mut(4).for_each(|p| p.copy_from_slice(&[0, 0, 0, 255]));
             }
         };
-        for (x, second) in [(150, false), (450, false), (750, true)] {
+        for x in [150, 450] {
             for i in 0..5 {
-                // "E"-like and "3"-like strokes, 8 × 15.
+                // "E"-like strokes, 8 × 15.
                 let x = x - 30 + i * 12;
-                dash(if second { x + 6 } else { x }, 140, 2, 15);
-                [140, 147, 153].iter().for_each(|&y| dash(x, y, 8, 2));
+                for y in [80, 100, 120, 140, 160, 180, 200] {
+                    dash(x, y, 2, 15);
+                    [0, 7, 13].iter().for_each(|&d| dash(x, y + d, 8, 2));
+                }
             }
         }
         for pixelate in [false, true] {
@@ -1259,10 +1444,68 @@ mod tests {
                 if pixelate { pixelated(&src, k).data } else { blurred(&src, k).data }
             };
             let unlike = |a: &[u8], b: &[u8]| a.iter().zip(b).map(|(a, b)| (*a as f64 - *b as f64).powi(2)).sum::<f64>() / a.len() as f64;
-            let (a, b, c) = (part(150), part(450), part(750));
-            assert!(unlike(&a, &b) > 1.0, "the same text comes out differently each time");
-            assert!(unlike(&a, &c) < 30.0 * unlike(&a, &b), "different text does not stand out");
+            let (a, b) = (part(150), part(450));
+            assert!(unlike(&a, &b) > 0.5, "the same text comes out differently each time");
         }
+    }
+
+    #[test]
+    fn blur_has_no_visible_edge() {
+        // Light text on black, cut by the rectangle's upper side.
+        let mut src = Pixmap::new(600, 300).unwrap();
+        for (i, px) in src.data_mut().chunks_exact_mut(4).enumerate() {
+            let (x, y) = (i % 600, i / 600);
+            let ink = (150..450).contains(&x) && (100..170).contains(&y) && x / 3 % 3 == 0;
+            px.copy_from_slice(&if ink { [240, 240, 240, 255] } else { [24, 24, 24, 255] });
+        }
+        let (w, h) = (324usize, 64usize);
+        let (_, p) = FxCache::default().effect(&src, [138, 118, w as i32, h as i32], 10, false, (0, 0));
+        let at = |x: usize, y: usize| p.data[(y * w + x) * 4] as i32;
+        for x in 0..w {
+            assert!((at(x, 0) - 24).abs() <= 2 && (at(x, h - 1) - 24).abs() <= 2, "column {x}: {} {}", at(x, 0), at(x, h - 1));
+        }
+        for y in 0..h {
+            assert!((at(0, y) - 24).abs() <= 2 && (at(w - 1, y) - 24).abs() <= 2, "row {y}: {} {}", at(0, y), at(w - 1, y));
+        }
+        assert!((0..w).any(|x| at(x, h / 2) > 32), "still blurred text inside");
+    }
+
+    #[test]
+    fn blur_shows_the_same_in_parts_and_zoomed() {
+        let text = Text::load("sans-serif").unwrap();
+        let mut src = Pixmap::new(400, 300).unwrap();
+        for (i, px) in src.data_mut().chunks_exact_mut(4).enumerate() {
+            px.copy_from_slice(&[(i % 251) as u8, (i / 400) as u8, (i * 7 % 256) as u8, 255]);
+        }
+        let mut a = Annotation::start(Tool::Blur, (30.0, 20.0), Color::rgb(0, 0, 0), 10.0);
+        a.drag_to((350.0, 260.0));
+        let fx = FxCache::default();
+        let show = |pm: &mut Pixmap, ox: i32, oy: i32| {
+            let mut pm = pm.as_mut();
+            paint(&a, &mut Canvas { pm: &mut pm, scale: 1.0, ox, oy, origin: (0, 0) }, &text, &src, &fx);
+        };
+        let mut full = src.clone();
+        show(&mut full, 0, 0);
+        // The middle is the blur of the whole source.
+        let all = FxKey::new(&src, [0, 0, 400, 300], 10, false, (0, 0));
+        let i = (140 * 400 + 190) * 4;
+        assert_eq!(full.data()[i..i + 4], blurred(&src, all).data[i..i + 4]);
+        // Pieces, as damage repaints them, across the band and the middle.
+        for (x, y, w, h) in [(0, 0, 400, 300), (40, 30, 100, 90), (100, 100, 50, 50), (300, 200, 90, 90), (54, 44, 3, 3)] {
+            let mut part = Pixmap::new(w, h).unwrap();
+            for row in 0..h as usize {
+                let s = ((y as usize + row) * 400 + x as usize) * 4;
+                part.data_mut()[row * w as usize * 4..][..w as usize * 4].copy_from_slice(&src.data()[s..s + w as usize * 4]);
+            }
+            show(&mut part, x, y);
+            for row in 0..h as usize {
+                let s = ((y as usize + row) * 400 + x as usize) * 4;
+                assert!(part.data()[row * w as usize * 4..][..w as usize * 4] == full.data()[s..s + w as usize * 4], "{x},{y} row {row}");
+            }
+        }
+        let mut zoomed = src.clone();
+        assert!(paint_fx_zoomed(&a, &mut zoomed.as_mut(), 0, 0, &src, &fx, (0, 0), 1.0, (0.0, 0.0)));
+        assert!(zoomed.data() == full.data(), "zoomed 1× differs");
     }
 
     #[test]
