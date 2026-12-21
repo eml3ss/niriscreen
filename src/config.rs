@@ -108,7 +108,7 @@ impl CaptureKind {
         match self {
             CaptureKind::Region => tr!("Скриншот области", "Region screenshot"),
             CaptureKind::Screen => tr!("Скриншот экрана", "Screen screenshot"),
-            CaptureKind::All => tr!("Все мониторы", "All monitors"),
+            CaptureKind::All => tr!("Скриншот всех мониторов", "All monitors screenshot"),
             CaptureKind::Window => tr!("Скриншот окна", "Window screenshot"),
             CaptureKind::LastRegion => tr!("Повторить последнюю область", "Repeat last region"),
         }
@@ -186,6 +186,7 @@ impl Default for Config {
             workflows: vec![
                 wf("region", "Print", CaptureKind::Region),
                 wf("screen", "Shift+Print", CaptureKind::Screen),
+                wf("all", "Ctrl+Shift+Print", CaptureKind::All),
                 wf("window", "Ctrl+Print", CaptureKind::Window),
                 wf("last-region", "Alt+Print", CaptureKind::LastRegion),
             ],
@@ -353,6 +354,12 @@ tasks = ["save", "clipboard", "notify"]
 name = "screen"
 key = "Shift+Print"
 capture = "screen"
+tasks = ["save", "clipboard", "notify"]
+
+[[workflow]]
+name = "all"
+key = "Ctrl+Shift+Print"
+capture = "all"
 tasks = ["save", "clipboard", "notify"]
 
 [[workflow]]
