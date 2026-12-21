@@ -2,6 +2,7 @@
 
 use adw::prelude::*;
 use gtk::{gio, glib};
+use niriscreen::config::Config;
 use niriscreen::encode::Format;
 use niriscreen::i18n::{self, Language};
 use niriscreen::{paths, tr, tray};
@@ -207,6 +208,37 @@ fn tray_group(ctx: &CtxRef) -> adw::PreferencesGroup {
             let _ = tray::start_detached();
         }
     });
+    group.add(&row);
+
+    let row = adw::SwitchRow::builder()
+        .title(tr!("Показывать иконку", "Show the icon"))
+        .subtitle(tr!(
+            "Без неё niriscreen работает в фоне. Вернуть иконку можно и повторным запуском из меню приложений",
+            "Without it niriscreen keeps running in the background. Starting it from the app launcher again also brings the icon back"
+        ))
+        .active(ctx.cfg.borrow().tray.icon)
+        .build();
+    let c = ctx.clone();
+    row.connect_active_notify(move |row| {
+        let on = row.is_active();
+        // Also called when the switch follows a change made elsewhere.
+        if Config::load().is_ok_and(|cfg| cfg.tray.icon != on) {
+            c.edit(|cfg| cfg.tray.icon = on);
+        }
+    });
+    // The tray's own menu and the launcher change it too.
+    let file = gio::File::for_path(paths::config_file());
+    if let Ok(monitor) = file.monitor_file(gio::FileMonitorFlags::WATCH_MOVES, gio::Cancellable::NONE) {
+        let r = row.downgrade();
+        monitor.connect_changed(move |_, _, _, _| {
+            if let (Some(row), Ok(cfg)) = (r.upgrade(), Config::load()) {
+                row.set_active(cfg.tray.icon);
+            }
+        });
+        row.connect_destroy(move |_| {
+            monitor.cancel(); // keeps the monitor alive until then
+        });
+    }
     group.add(&row);
 
     let row = adw::SwitchRow::builder()

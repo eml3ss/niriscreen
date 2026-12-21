@@ -34,8 +34,14 @@ pub fn run() -> Result<()> {
     let _lock = single_instance()?;
     let cfg = Config::load()?;
     let standby = standby::Keeper::start(self_exe, cfg.tray.standby);
-    let tray = NiriTray { icons: icons(), cfg, recent: Vec::new() };
-    let handle = tray.spawn().map_err(|e| anyhow!("{}: {e}", tr!("трей недоступен", "tray unavailable")))?;
+    // Hidden, the icon is gone altogether (trays differ in what they do with a passive
+    // one); this process stays for the standby.
+    let icons = icons();
+    let show = |cfg: Config| {
+        let tray = NiriTray { icons: icons.clone(), cfg, recent: Vec::new() };
+        tray.spawn().map_err(|e| anyhow!("{}: {e}", tr!("трей недоступен", "tray unavailable")))
+    };
+    let mut shown = if cfg.tray.icon { Some(show(cfg)?) } else { None };
 
     // Reload on config edits. The watcher thread only signals; work happens here.
     let (tx, rx) = mpsc::channel::<()>();
@@ -58,8 +64,18 @@ pub fn run() -> Result<()> {
         let Ok(cfg) = Config::load() else { continue };
         i18n::init(cfg.language);
         standby.set_wanted(cfg.tray.standby);
-        if handle.update(|t| t.cfg = cfg).is_none() {
-            return Ok(()); // service gone
+        match &shown {
+            Some(handle) if !cfg.tray.icon => {
+                handle.shutdown().wait();
+                shown = None;
+            }
+            Some(handle) => {
+                if handle.update(|t| t.cfg = cfg).is_none() {
+                    return Ok(()); // service gone
+                }
+            }
+            None if cfg.tray.icon => shown = show(cfg).map_err(|e| eprintln!("niriscreen tray: {e:#}")).ok(),
+            None => {}
         }
     }
 }
@@ -235,6 +251,15 @@ impl ksni::Tray for NiriTray {
         );
         items.push(
             StandardItem {
+                label: tr!("Скрыть иконку", "Hide icon").into(),
+                icon_name: "view-conceal-symbolic".into(),
+                activate: Box::new(|_| hide_icon()),
+                ..Default::default()
+            }
+            .into(),
+        );
+        items.push(
+            StandardItem {
                 label: tr!("Выход", "Quit").into(),
                 icon_name: "application-exit-symbolic".into(),
                 activate: Box::new(|_| quit_all()),
@@ -243,6 +268,35 @@ impl ksni::Tray for NiriTray {
             .into(),
         );
         items
+    }
+}
+
+/// Hides the icon (the config watcher takes it down) and says how to get it back.
+fn hide_icon() {
+    if let Err(e) = Config::set_tray_icon(&paths::config_file(), false) {
+        eprintln!("niriscreen tray: {e:#}");
+        return;
+    }
+    spawn(Command::new("notify-send").args(["-a", "niriscreen", "-i", "niriscreen"]).args([
+        tr!("Иконка скрыта", "Icon hidden"),
+        tr!(
+            "niriscreen работает в фоне. Чтобы вернуть иконку, запусти его ещё раз из меню приложений.",
+            "niriscreen keeps running in the background. Start it from the app launcher again to bring the icon back."
+        ),
+    ]));
+}
+
+/// What the launcher shortcut does: brings a hidden icon back, else starts the tray, or
+/// opens the settings when it already runs.
+pub fn launch(cfg: &Config) -> Result<()> {
+    let hidden = !cfg.tray.icon;
+    if hidden {
+        Config::set_tray_icon(&paths::config_file(), true)?;
+    }
+    match is_running() {
+        true if hidden => Ok(()), // it watches the config
+        true => open_settings(),
+        false => start_detached(),
     }
 }
 

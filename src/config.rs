@@ -56,6 +56,9 @@ pub struct CaptureConfig {
 pub struct TrayConfig {
     /// Start the tray icon with niri (`spawn-at-startup`, written by `binds sync`).
     pub autostart: bool,
+    /// Show the icon. Without it the tray process still keeps a capture ready; starting
+    /// niriscreen from the launcher brings the icon back.
+    pub icon: bool,
     /// Keep a capture process ready (about 30 MB), so the overlay opens sooner and draws
     /// on the graphics card at once.
     pub standby: bool,
@@ -207,7 +210,7 @@ impl Default for CaptureConfig {
 
 impl Default for TrayConfig {
     fn default() -> Self {
-        Self { autostart: true, standby: true }
+        Self { autostart: true, icon: true, standby: true }
     }
 }
 
@@ -269,6 +272,29 @@ impl Config {
         Ok(())
     }
 
+    /// Shows or hides the tray icon in the config file, leaving the rest of the file
+    /// (comments too) as it is.
+    pub fn set_tray_icon(path: &Path, on: bool) -> Result<()> {
+        let mut cfg = Self::load_from(path)?;
+        if cfg.tray.icon == on {
+            return Ok(());
+        }
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        let edited = with_tray_icon(&text, on);
+        // Unusual spelling (an inline table, say): write it out afresh instead.
+        if !toml::from_str::<Config>(&edited).is_ok_and(|c| c.tray.icon == on) {
+            cfg.tray.icon = on;
+            return cfg.save_to(path);
+        }
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = path.with_extension("toml.tmp");
+        std::fs::write(&tmp, edited)?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
     pub fn theme_path(&self) -> PathBuf {
         self.theme.as_deref().map(paths::expand).unwrap_or_else(paths::default_theme_file)
     }
@@ -310,6 +336,7 @@ override_conflicts = false   # true: take over keys niri already binds (e.g. sto
 
 [tray]
 autostart = true         # `binds sync` adds spawn-at-startup "niriscreen" "tray"
+icon = true              # false hides it; `niriscreen launch` brings it back
 standby = true           # keep a capture process ready (~30 MB) for a faster start
 
 # capture: region | screen | all | window | last-region
@@ -341,6 +368,21 @@ capture = "last-region"
 tasks = ["save", "clipboard", "notify"]
 "##;
 
+/// `text` with `icon` set in its `[tray]` section.
+fn with_tray_icon(text: &str, on: bool) -> String {
+    let line = format!("icon = {on}");
+    let mut lines: Vec<&str> = text.lines().collect();
+    let Some(head) = lines.iter().position(|l| l.trim_start().starts_with("[tray]")) else {
+        return format!("{}\n\n[tray]\n{line}\n", text.trim_end());
+    };
+    let end = lines[head + 1..].iter().position(|l| l.trim_start().starts_with('[')).map_or(lines.len(), |n| head + 1 + n);
+    match lines[head + 1..end].iter().position(|l| l.split_once('=').is_some_and(|(k, _)| k.trim() == "icon")) {
+        Some(n) => lines[head + 1 + n] = &line,
+        None => lines.insert(head + 1, &line),
+    }
+    lines.join("\n") + "\n"
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -356,6 +398,22 @@ mod tests {
             .try_into()
             .unwrap();
         assert_eq!(t[1], Task::Command { command: "echo {path}".into() });
+    }
+
+    #[test]
+    fn hiding_the_icon_keeps_the_file() {
+        let text = "# mine\nlanguage = \"ru\"\n\n[tray] # t\nautostart = true\n\n[capture]\nicon_like = 1\n";
+        let off = with_tray_icon(text, false);
+        assert_eq!(off, "# mine\nlanguage = \"ru\"\n\n[tray] # t\nicon = false\nautostart = true\n\n[capture]\nicon_like = 1\n");
+        assert_eq!(with_tray_icon(&off, true), off.replace("icon = false", "icon = true"));
+        assert_eq!(with_tray_icon("a = 1", false), "a = 1\n\n[tray]\nicon = false\n");
+
+        let p = std::env::temp_dir().join(format!("niriscreen-icon-{}.toml", std::process::id()));
+        std::fs::write(&p, "tray = { autostart = false }\n").unwrap();
+        Config::set_tray_icon(&p, false).unwrap();
+        let back = Config::load_from(&p).unwrap();
+        assert!(!back.tray.icon && !back.tray.autostart);
+        std::fs::remove_file(p).ok();
     }
 
     #[test]

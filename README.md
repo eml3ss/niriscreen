@@ -52,7 +52,7 @@ niri (keys) ──spawn──▶ niriscreen run <workflow>
 niriscreen run region              # what niri runs
 niriscreen tray                    # tray icon (usually started by niri)
 niriscreen settings                # settings window
-niriscreen launch                  # launcher shortcut: start the tray, or open settings if it runs
+niriscreen launch                  # launcher shortcut: start the tray, or open settings if it runs; brings a hidden icon back
 niriscreen capture screen|all|window|region|last-region [-d 3]
 niriscreen theme                   # effective theme with defaults filled in
 niriscreen theme accent '#f5c2e7'  # also repaints an open overlay
@@ -67,6 +67,8 @@ niriscreen history
 
 The app icon has fixed colours (accent `#d86e51`) and the tray icon is a white glyph (`icon::TRAY_SVG`); neither follows the palette. Left click captures a region.
 The menu has every workflow, the screenshots folder, recent captures, settings and quit; quit also closes an open settings window.
+The icon can be hidden from its menu or the settings (`tray.icon`): niriscreen then keeps running in the background, and opening it from the app launcher brings the icon back.
+
 The tray watches `config.toml`, so labels and language update live.
 
 `niriscreen init` also writes `~/.local/share/applications/niriscreen.desktop` (the settings window's app_id is `niriscreen`, so docks show it as niriscreen) with absolute paths

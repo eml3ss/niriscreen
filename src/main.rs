@@ -42,7 +42,8 @@ enum Cmd {
     },
     /// Tray icon (the resident process; started by niri when tray.autostart is on).
     Tray,
-    /// What the launcher shortcut runs: start the tray, or open the settings if it runs.
+    /// What the launcher shortcut runs: start the tray, or open the settings if it runs;
+    /// brings a hidden tray icon back.
     Launch,
     /// Open the settings window (a separate process that exits when closed).
     Settings,
@@ -142,13 +143,7 @@ fn real_main(cli: Cli) -> Result<()> {
         Cmd::Capture { kind, delay } => capture(&cfg, &Cmd::Capture { kind, delay }, kind, cli.config.as_deref()),
         Cmd::Standby => standby_main(),
         Cmd::Tray => tray::run(),
-        Cmd::Launch => {
-            if tray::is_running() {
-                tray::open_settings()
-            } else {
-                tray::start_detached()
-            }
-        }
+        Cmd::Launch => tray::launch(&cfg),
         Cmd::Notify { icon, file, title, body } => pipeline::notify_saved(&icon, &file, &title, &body),
         Cmd::Settings => {
             let exe = tray::settings_exe();
