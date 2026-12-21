@@ -970,80 +970,137 @@ fn blurred(src: &Pixmap, k: FxKey) -> Patch {
     Patch { data: a, block: 1, middle: None }
 }
 
-/// The key's rectangle of `all`, the blur of the whole source, turning towards its edges
-/// into the colours just outside of it: scrambling carries colours far, and they would end
-/// in a visible line there. Only pixels outside are used, which everybody sees anyway.
-fn feathered(src: &Pixmap, all: Rc<Patch>, k: FxKey, mut data: Vec<u8>) -> Patch {
-    let (sw, sh) = (src.width() as i32, src.height() as i32);
-    let (w, h) = (k.w as usize, k.h as usize);
-    let r = blur_radius(k.strength) as i32;
-    // The colours along one side, smoothed. None at the edge of the picture.
-    let side = |x: i32, y: i32, dx: i32, dy: i32, n: i32| -> Option<Vec<[f32; 4]>> {
-        if x < 0 || y < 0 || x >= sw || y >= sh {
-            return None;
-        }
-        // Brightness first, so that ordering the pixels orders them by it.
-        let pixels: Vec<(u32, [u8; 4])> = (0..n)
-            .map(|i| {
-                let s = (((y + dy * i) * sw + x + dx * i) * 4) as usize;
-                let p: [u8; 4] = src.data()[s..s + 4].try_into().unwrap();
-                (p[0] as u32 + 5 * p[1] as u32 + 2 * p[2] as u32, p)
-            })
-            .collect();
-        // The median around: the background, also where the side cuts through a text.
-        // Taken every few pixels (counted in the layout, as in `scrambled`): smoothed anyway.
-        let every = (r / 3).max(1);
-        let start = if dx == 1 { x + k.origin.0 } else { y + k.origin.1 }.rem_euclid(every);
-        let mut near = Vec::new();
-        let mut line: Vec<[f32; 4]> = Vec::with_capacity(n as usize);
-        let mut i = -start;
-        while i < n {
-            near.clear();
-            near.extend((-6..=6).map(|j| i + j * every).filter(|j| (0..n).contains(j)).map(|j| pixels[j as usize]));
-            if near.is_empty() {
-                near.push(pixels[0]);
+/// The colours just outside of an effect's rectangle, which the effect turns into towards
+/// its edges: scrambling carries colours far, and they would end in a visible line there.
+/// Only pixels outside are used, which everybody sees anyway.
+struct Sides {
+    left: Option<Vec<[f32; 4]>>,
+    right: Option<Vec<[f32; 4]>>,
+    top: Option<Vec<[f32; 4]>>,
+    bottom: Option<Vec<[f32; 4]>>,
+    /// How much of the effect shows so many pixels from the left or right (top or bottom)
+    /// side: none at it, all from the end of the list on.
+    across: Vec<f32>,
+    down: Vec<f32>,
+    w: usize,
+    h: usize,
+}
+
+impl Sides {
+    /// `band`: over how many pixels the effect fades in.
+    fn new(src: &Pixmap, k: FxKey, band: f32) -> Sides {
+        let (sw, sh) = (src.width() as i32, src.height() as i32);
+        let r = blur_radius(k.strength) as i32;
+        // The colours along one side, smoothed. None at the edge of the picture.
+        let side = |x: i32, y: i32, dx: i32, dy: i32, n: i32| -> Option<Vec<[f32; 4]>> {
+            if x < 0 || y < 0 || x >= sw || y >= sh {
+                return None;
             }
-            let mid = near.len() / 2;
-            let colour = near.select_nth_unstable(mid).1.1.map(f32::from);
-            line.resize((i + every).min(n) as usize, colour);
-            i += every;
-        }
-        for _ in 0..2 {
-            let mut sums = vec![[0f64; 4]];
-            for p in &line {
-                let last = *sums.last().unwrap();
-                sums.push(std::array::from_fn(|c| last[c] + p[c] as f64));
-            }
-            line = (0..n)
+            // Brightness first, so that ordering the pixels orders them by it.
+            let pixels: Vec<(u32, [u8; 4])> = (0..n)
                 .map(|i| {
-                    let (a, b) = ((i - r).max(0) as usize, (i + r + 1).min(n) as usize);
-                    std::array::from_fn(|c| ((sums[b][c] - sums[a][c]) / (b - a) as f64) as f32)
+                    let s = (((y + dy * i) * sw + x + dx * i) * 4) as usize;
+                    let p: [u8; 4] = src.data()[s..s + 4].try_into().unwrap();
+                    (p[0] as u32 + 5 * p[1] as u32 + 2 * p[2] as u32, p)
                 })
                 .collect();
+            // The median around: the background, also where the side cuts through a text.
+            // Taken every few pixels (counted in the layout, as in `scrambled`): smoothed anyway.
+            let every = (r / 3).max(1);
+            let start = if dx == 1 { x + k.origin.0 } else { y + k.origin.1 }.rem_euclid(every);
+            let mut near = Vec::new();
+            let mut line: Vec<[f32; 4]> = Vec::with_capacity(n as usize);
+            let mut i = -start;
+            while i < n {
+                near.clear();
+                near.extend((-6..=6).map(|j| i + j * every).filter(|j| (0..n).contains(j)).map(|j| pixels[j as usize]));
+                if near.is_empty() {
+                    near.push(pixels[0]);
+                }
+                let mid = near.len() / 2;
+                let colour = near.select_nth_unstable(mid).1.1.map(f32::from);
+                line.resize((i + every).min(n) as usize, colour);
+                i += every;
+            }
+            for _ in 0..2 {
+                let mut sums = vec![[0f64; 4]];
+                for p in &line {
+                    let last = *sums.last().unwrap();
+                    sums.push(std::array::from_fn(|c| last[c] + p[c] as f64));
+                }
+                line = (0..n)
+                    .map(|i| {
+                        let (a, b) = ((i - r).max(0) as usize, (i + r + 1).min(n) as usize);
+                        std::array::from_fn(|c| ((sums[b][c] - sums[a][c]) / (b - a) as f64) as f32)
+                    })
+                    .collect();
+            }
+            Some(line)
+        };
+        let ramp = |len: i32| -> Vec<f32> {
+            let band = band.min(len as f32 / 2.0).max(1.0);
+            (0..band.ceil() as usize)
+                .map(|d| {
+                    let t = ((d as f32 + 0.5) / band).min(1.0);
+                    t * t * (3.0 - 2.0 * t)
+                })
+                .collect()
+        };
+        Sides {
+            left: side(k.x - 1, k.y, 0, 1, k.h),
+            right: side(k.x + k.w, k.y, 0, 1, k.h),
+            top: side(k.x, k.y - 1, 1, 0, k.w),
+            bottom: side(k.x, k.y + k.h, 1, 0, k.w),
+            across: ramp(k.w),
+            down: ramp(k.h),
+            w: k.w as usize,
+            h: k.h as usize,
         }
-        Some(line)
-    };
-    let left = side(k.x - 1, k.y, 0, 1, k.h);
-    let right = side(k.x + k.w, k.y, 0, 1, k.h);
-    let top = side(k.x, k.y - 1, 1, 0, k.w);
-    let bottom = side(k.x, k.y + k.h, 1, 0, k.w);
-    // How much of the blur shows `d` pixels from a side: none at it, all from the band on.
-    let ramp = |len: usize| -> Vec<f32> {
-        let band = (r as f32 * 2.5).min(48.0).min(len as f32 / 2.0).max(1.0);
-        (0..band.ceil() as usize)
-            .map(|d| {
-                let t = ((d as f32 + 0.5) / band).min(1.0);
-                t * t * (3.0 - 2.0 * t)
-            })
-            .collect()
-    };
-    let (across, down) = (ramp(w), ramp(h));
-    let shown = |line: &Option<Vec<[f32; 4]>>, ramp: &[f32], d: usize| if line.is_some() { ramp.get(d).copied().unwrap_or(1.0) } else { 1.0 };
+    }
+
+    /// Fades the effect's pixel `px` at (x, y) of the rectangle.
+    #[inline]
+    fn fade(&self, px: &mut [u8; 4], x: usize, y: usize) {
+        let shown = |line: &Option<Vec<[f32; 4]>>, ramp: &[f32], d: usize| if line.is_some() { ramp.get(d).copied().unwrap_or(1.0) } else { 1.0 };
+        let (t, b) = (shown(&self.top, &self.down, y), shown(&self.bottom, &self.down, self.h - 1 - y));
+        let (l, r) = (shown(&self.left, &self.across, x), shown(&self.right, &self.across, self.w - 1 - x));
+        let show = t * b * l * r;
+        if show >= 1.0 {
+            return;
+        }
+        // Mostly one side is near.
+        if l * r >= 1.0 && (t >= 1.0 || b >= 1.0) {
+            if let Some(line) = if t < 1.0 { &self.top } else { &self.bottom } {
+                *px = std::array::from_fn(|c| (px[c] as f32 * show + line[x][c] * (1.0 - show) + 0.5) as u8);
+            }
+            return;
+        }
+        // The nearer a side, the more its colour counts.
+        let mut sum = [0f32; 4];
+        let mut total = 0.0;
+        for (line, at, v) in [(&self.top, x, t), (&self.bottom, x, b), (&self.left, y, l), (&self.right, y, r)] {
+            if let (Some(line), true) = (line, v < 1.0) {
+                let weight = (1.0 - v) / (v + 1e-4);
+                total += weight;
+                for c in 0..4 {
+                    sum[c] += line[at][c] * weight;
+                }
+            }
+        }
+        *px = std::array::from_fn(|c| (px[c] as f32 * show + sum[c] / total * (1.0 - show) + 0.5) as u8);
+    }
+}
+
+/// The key's rectangle of `all`, the blur of the whole source, with soft edges ([`Sides`]).
+fn feathered(src: &Pixmap, all: Rc<Patch>, k: FxKey, mut data: Vec<u8>) -> Patch {
+    let sw = src.width() as i32;
+    let (w, h) = (k.w as usize, k.h as usize);
+    let sides = Sides::new(src, k, (blur_radius(k.strength) as f32 * 2.5).min(48.0));
 
     let stride = w * 4;
     data.resize(stride * h, 0);
     // Beyond these many columns and rows from the sides the blur is as it was.
-    let (nx, ny) = (across.len(), down.len());
+    let (nx, ny) = (sides.across.len(), sides.down.len());
     let whole = nx * 2 >= w || ny * 2 >= h;
     let blur = &all.data;
     // Only the band around the middle is work: cores are not worth waking for less.
@@ -1060,36 +1117,7 @@ fn feathered(src: &Pixmap, all: Rc<Patch>, k: FxKey, mut data: Vec<u8>) -> Patch
             } else {
                 row.copy_from_slice(from);
             }
-            let (t, b) = (shown(&top, &down, y), shown(&bottom, &down, h - 1 - y));
-            let mut mix = |x: usize| {
-                let (l, r) = (shown(&left, &across, x), shown(&right, &across, w - 1 - x));
-                let show = t * b * l * r;
-                if show >= 1.0 {
-                    return;
-                }
-                let px: &mut [u8; 4] = (&mut row[x * 4..x * 4 + 4]).try_into().unwrap();
-                // Mostly one side is near.
-                if l * r >= 1.0 && (t >= 1.0 || b >= 1.0) {
-                    let line = if t < 1.0 { &top } else { &bottom };
-                    if let Some(line) = line {
-                        *px = std::array::from_fn(|c| (px[c] as f32 * show + line[x][c] * (1.0 - show) + 0.5) as u8);
-                    }
-                    return;
-                }
-                // The nearer a side, the more its colour counts.
-                let mut sum = [0f32; 4];
-                let mut total = 0.0;
-                for (line, at, v) in [(&top, x, t), (&bottom, x, b), (&left, y, l), (&right, y, r)] {
-                    if let (Some(line), true) = (line, v < 1.0) {
-                        let weight = (1.0 - v) / (v + 1e-4);
-                        total += weight;
-                        for c in 0..4 {
-                            sum[c] += line[at][c] * weight;
-                        }
-                    }
-                }
-                *px = std::array::from_fn(|c| (px[c] as f32 * show + sum[c] / total * (1.0 - show) + 0.5) as u8);
-            };
+            let mut mix = |x: usize| sides.fade((&mut row[x * 4..x * 4 + 4]).try_into().unwrap(), x, y);
             if middle {
                 (0..nx).for_each(&mut mix);
                 (w - nx..w).for_each(&mut mix);
@@ -1180,11 +1208,12 @@ fn box_cols(src: &[u8], band: &mut [u8], y0: usize, w: usize, h: usize, r: usize
 }
 
 /// Pixelates the key's area: blocks of `strength` pixels from its top-left corner, each the
-/// average of the scrambled source's pixels there. The patch holds one BGRA
-/// value per block; [`blit_patch`] spreads them out.
+/// average of the scrambled source's pixels there, with soft edges in steps of a block
+/// ([`Sides`]). The patch holds one BGRA value per block; [`blit_patch`] spreads them out.
 fn pixelated(src: &Pixmap, k: FxKey) -> Patch {
     let (w, h, b) = (k.w as usize, k.h as usize, k.strength as usize);
     let (cols, rows) = (w.div_ceil(b), h.div_ceil(b));
+    let sides = Sides::new(src, k, b as f32 * 2.5);
     let src = scrambled(src, k);
     let mut data = vec![0u8; cols * rows * 4];
     par_rows(&mut data, cols * 4, rows, |r0, band| {
@@ -1204,9 +1233,10 @@ fn pixelated(src: &Pixmap, k: FxKey) -> Patch {
             }
             for (i, (s, o)) in sums.iter().zip(out.chunks_exact_mut(4)).enumerate() {
                 let n = (b.min(w - i * b) * (y1 - y0)) as u32;
-                for c in 0..4 {
-                    o[c] = (s[c] / n) as u8;
-                }
+                let o: &mut [u8; 4] = o.try_into().unwrap();
+                *o = s.map(|v| (v / n) as u8);
+                // By the block's centre.
+                sides.fade(o, (i * b + (i * b + b).min(w)) / 2, (y0 + y1) / 2);
             }
         }
     });
@@ -1468,6 +1498,25 @@ mod tests {
             assert!((at(0, y) - 24).abs() <= 2 && (at(w - 1, y) - 24).abs() <= 2, "row {y}: {} {}", at(0, y), at(w - 1, y));
         }
         assert!((0..w).any(|x| at(x, h / 2) > 32), "still blurred text inside");
+    }
+
+    #[test]
+    fn pixelate_fades_out_towards_its_edges() {
+        // Stripes in the middle of a flat picture: far more light inside than at the edge.
+        let mut src = Pixmap::new(600, 300).unwrap();
+        for (i, px) in src.data_mut().chunks_exact_mut(4).enumerate() {
+            let ink = (100..500).contains(&(i % 600)) && (100..200).contains(&(i / 600)) && i % 2 == 0;
+            px.copy_from_slice(&if ink { [240, 240, 240, 255] } else { [24, 24, 24, 255] });
+        }
+        let (_, p) = FxCache::default().effect(&src, [90, 90, 420, 120], 12, true, (0, 0));
+        let (cols, rows) = (35, 10);
+        let mean = |inside: &dyn Fn(usize, usize) -> bool| {
+            let v: Vec<u32> = (0..rows * cols).filter(|i| inside(i % cols, i / cols)).map(|i| p.data[i * 4] as u32).collect();
+            v.iter().sum::<u32>() / v.len() as u32
+        };
+        let ring = mean(&|x, y| x == 0 || y == 0 || x == cols - 1 || y == rows - 1);
+        let middle = mean(&|x, y| (3..cols - 3).contains(&x) && (3..rows - 3).contains(&y));
+        assert!(ring < 45 && middle > 70, "ring {ring}, middle {middle}");
     }
 
     #[test]
