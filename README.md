@@ -2,7 +2,7 @@
 
 A screenshot tool for [niri](https://github.com/YaLTeR/niri), written in Rust.
 
-- Region selection on a frozen frame, across monitors too; window snapping, magnifier with a colour picker
+- Region selection on a frozen frame, across monitors too; window snapping, round magnifier (wheel to zoom) with a colour picker
 - Hotkeys through niri's own binds, no keyboard grabbing of its own
 - PNG, JPEG XL, AVIF, WebP; save, clipboard, notifications, a custom command
 - The saved-capture notification has buttons: open, show in folder, edit (Noctalia's annotator, only there), delete (for good, not to the trash); clicking the notification opens the file. On Noctalia they are icons when a Nerd Font is installed
@@ -92,7 +92,7 @@ Strings sit next to the code as `tr!("…", "…")` pairs.
 ## Selection overlay
 
 Drag: region · click a window: window · click empty space / Enter / F: whole screen ·
-C: copy the colour under the cursor · M: magnifier · right click: drop the selection / quit · Esc: cancel.
+C: copy the colour under the cursor · wheel: zoom the magnifier, all the way down turns it off (M too) · right click: drop the selection / quit · Esc: cancel.
 
 Zoom: Ctrl + wheel or Ctrl+= / Ctrl+- zoom the frozen picture in and out at the pointer (on the
 monitor under it, up to 32×, crisp pixels from 2×), Ctrl+0 goes back to 1:1. Dragging with Ctrl held moves the zoomed picture around.

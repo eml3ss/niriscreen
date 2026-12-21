@@ -77,6 +77,15 @@ impl PointerHandler for App {
                 continue;
             }
             match ev.kind {
+                // Selecting, the wheel zooms the magnifier.
+                PointerEventKind::Axis { vertical, .. } if !self.tool_mode() && self.theme.magnifier.enabled => {
+                    self.scrolled += if vertical.discrete != 0 { vertical.discrete as f64 } else { vertical.absolute / 15.0 };
+                    while self.scrolled.abs() >= 1.0 {
+                        self.magnifier = super::render::magnifier_step(self.magnifier, self.magnifier_last, self.scrolled < 0.0);
+                        self.magnifier_last = self.magnifier.unwrap_or(self.magnifier_last);
+                        self.scrolled -= self.scrolled.signum();
+                    }
+                }
                 PointerEventKind::Enter { .. } => self.cursor = Some(c),
                 PointerEventKind::Leave { .. } => {
                     if self.drag.is_none() && self.cursor.and_then(|c| self.surface_at(c)) == Some(idx) {
@@ -347,7 +356,7 @@ impl KeyboardHandler for App {
                 }
             }
             (_, Some('m')) => {
-                self.magnifier = !self.magnifier;
+                self.magnifier = if self.magnifier.is_some() { None } else { Some(self.magnifier_last) };
                 self.redraw_all();
             }
             _ => {}

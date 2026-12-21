@@ -174,7 +174,11 @@ struct App {
     watcher: Option<notify::RecommendedWatcher>,
     reload_tx: Option<calloop::channel::Sender<()>>,
     text: Text,
-    magnifier: bool,
+    /// The magnifier's zoom, None while it is off, and the one it comes back with.
+    magnifier: Option<u32>,
+    magnifier_last: u32,
+    /// Touchpad scrolling not yet worth a notch.
+    scrolled: f64,
 
     /// `NIRISCREEN_DEBUG=1`: committed frames and damaged area, printed once a second.
     stats: Option<Stats>,
@@ -264,6 +268,7 @@ pub fn select(
 ) -> Result<Selection> {
     let show_cursor = show_cursor && with_cursor.is_some();
     let (theme, text) = preloaded.join().map_err(|_| anyhow!("loading the theme failed"))??;
+    let magnifier = theme.magnifier.zoom;
 
     let (conn, gpu) = match warm {
         // The card may have lost its memory while waiting (a suspend): look before using it.
@@ -299,7 +304,9 @@ pub fn select(
         watcher: None,
         reload_tx: None,
         text,
-        magnifier: true,
+        magnifier: Some(magnifier),
+        magnifier_last: magnifier,
+        scrolled: 0.0,
         stats: std::env::var_os("NIRISCREEN_DEBUG").map(|_| Stats {
             since: std::time::Instant::now(),
             frames: 0,
@@ -451,6 +458,10 @@ impl App {
                         Ok(t) => self.text = t,
                         Err(e) => eprintln!("niriscreen: {e:#}"),
                     }
+                }
+                if theme.magnifier.zoom != self.theme.magnifier.zoom {
+                    self.magnifier_last = theme.magnifier.zoom;
+                    self.magnifier = self.magnifier.map(|_| theme.magnifier.zoom);
                 }
                 self.theme = theme;
                 for s in &mut self.surfaces {
