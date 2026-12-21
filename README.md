@@ -94,7 +94,7 @@ C: copy the colour under the cursor · M: magnifier · right click: drop the sel
 
 Zoom: Ctrl + wheel or Ctrl+= / Ctrl+- zoom the frozen picture in and out at the pointer (on the
 monitor under it, up to 32×, crisp pixels from 2×), Ctrl+0 goes back to 1:1. Dragging with Ctrl held moves the zoomed picture around.
-Zooming is drawn on the graphics card (EGL, OpenGL ES 3), which starts up when Ctrl goes down; without a
+Zooming and drawing run on the graphics card (EGL, OpenGL ES 3), which starts up when Ctrl goes down or a tool is picked; without a
 usable driver, or with `NIRISCREEN_GPU=0`, the CPU does it. Selecting,
 drawing and the colour picker work on the zoomed picture; the toolbar stays its normal size.
 `capture.window_snap = false` (or the switch in the settings) turns off the window highlight;

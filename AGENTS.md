@@ -22,7 +22,8 @@ Before writing a feature that runs per frame or per pointer event:
   uploading the buffer: a full-screen shm frame painted in 1.5 ms still showed at only
   157 of 280 frames/s. `NIRISCREEN_BENCH=2 niriscreen capture region` zooms the live
   overlay by itself (no input taken) and prints the real frame rate and the gaps between
-  frames; `2,draw` adds drawings, `2,wheel` turns the wheel; `NIRISCREEN_GPU=0` compares
+  frames; `2,draw` adds drawings, `2,wheel` turns the wheel, `2,select`, `2,blur`
+  and `2,cut` drag at 1:1; `NIRISCREEN_GPU=0` compares
   with the CPU path.
 - **Full-screen motion belongs on the graphics card** (`overlay/gpu.rs`): the shader draws
   the picture, zoom and dimming; the CPU paints only the layer above it

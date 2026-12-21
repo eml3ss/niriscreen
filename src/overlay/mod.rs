@@ -505,7 +505,7 @@ impl App {
         self.set_zoom((!v.is_identity() && !(done && target == 1.0)).then_some((idx, v)));
     }
 
-    /// Starts the graphics card up on a thread (once), for smooth zooming.
+    /// Starts the graphics card up on a thread (once), for zooming and drawing.
     pub(crate) fn start_gpu(&mut self) {
         let Some(tx) = self.gpu_tx.take() else { return };
         let conn = self.conn.clone();
@@ -519,7 +519,7 @@ impl App {
                     }
                     let _ = tx.send(gpu);
                 }
-                Err(e) => eprintln!("niriscreen: zooming on the CPU: {e:#}"),
+                Err(e) => eprintln!("niriscreen: drawing on the CPU: {e:#}"),
             }
         });
     }
@@ -770,15 +770,20 @@ impl App {
         }
     }
 
-    /// Whether output `idx` draws on the graphics card: from its first zoom on (or as
-    /// soon as one is likely), once the card is ready. Hands the surface over if need be.
+    /// Whether output `idx` draws on the graphics card: from its first zoom (or a held
+    /// Ctrl) or drawing tool on, once the card is ready. Hands the surface over if need be.
+    /// Merely selecting a region repaints little and keeps up on the CPU.
     fn use_gpu(&mut self, idx: usize) -> bool {
+        let editing = self.editor.as_ref().is_some_and(|e| e.mode != Mode::Select);
+        if editing {
+            self.start_gpu();
+        }
         let Some(gpu) = &self.gpu else { return false };
         if self.surfaces[idx].canvas.is_some() {
             return true;
         }
         let under_pointer = self.screen_cursor.and_then(|g| self.surface_at(g)) == Some(idx);
-        if self.view(idx).is_identity() && !(self.mods.ctrl && under_pointer) {
+        if self.view(idx).is_identity() && !((self.mods.ctrl || editing) && under_pointer) {
             return false;
         }
         let s = &mut self.surfaces[idx];
@@ -790,7 +795,7 @@ impl App {
                 true
             }
             Err(e) => {
-                eprintln!("niriscreen: zooming on the CPU: {e:#}");
+                eprintln!("niriscreen: drawing on the CPU: {e:#}");
                 self.gpu = None;
                 false
             }

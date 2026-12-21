@@ -2,7 +2,8 @@
 //! keyboard to the desktop), prints how evenly the frames came, and closes. The frame
 //! rate includes what tests cannot see: getting the picture to the compositor.
 //! `NIRISCREEN_BENCH=<seconds>,draw` puts a big blur, a cut and some shapes in the way;
-//! `,wheel` turns the wheel five notches and then resets the zoom, like a person would.
+//! `,wheel` turns the wheel five notches and then resets the zoom, like a person would;
+//! `,select`, `,blur` and `,cut` drag out a selection, a blur or a cut piece at 1:1.
 
 use std::time::{Duration, Instant};
 
@@ -18,6 +19,8 @@ use super::{App, Selection, render::View};
 
 pub(super) struct Bench {
     draw: bool,
+    /// What to drag at 1:1 (`,select`, `,blur`, `,cut`).
+    drag: Option<String>,
     /// Notches turned so far (`,wheel`; the reset is the last).
     wheel: Option<u32>,
     length: Duration,
@@ -33,7 +36,7 @@ impl Bench {
         let var = std::env::var("NIRISCREEN_BENCH").ok()?;
         let (secs, extra) = var.split_once(',').unwrap_or((&var, ""));
         let secs: f64 = secs.parse().ok()?;
-        Some(Bench { draw: extra == "draw", wheel: (extra == "wheel").then_some(0), length: Duration::from_secs_f64(secs), start: None, opened: Instant::now(), last: None, gaps: Vec::new() })
+        Some(Bench { draw: extra == "draw", drag: ["select", "blur", "cut"].contains(&extra).then(|| extra.to_string()), wheel: (extra == "wheel").then_some(0), length: Duration::from_secs_f64(secs), start: None, opened: Instant::now(), last: None, gaps: Vec::new() })
     }
 
     fn report(&mut self) {
@@ -106,6 +109,32 @@ impl App {
                 let o = self.output_rect(0);
                 self.zoom_at((o.x + 600.0, o.y + 400.0), factor);
             }
+            return;
+        }
+        if let Some(what) = b.drag.clone() {
+            let o = self.output_rect(0);
+            let s = t.as_secs_f64() * 4.0;
+            let p = (o.x + o.w * (0.62 + 0.3 * s.cos()), o.y + o.h * (0.62 + 0.3 * s.sin()));
+            let from = (o.x + o.w * 0.1, o.y + o.h * 0.15);
+            self.screen_cursor = Some(p);
+            self.cursor = Some(p);
+            match (what.as_str(), &mut self.editor) {
+                ("select", _) => self.drag = Some(from),
+                (_, Some(e)) => {
+                    use crate::annotate::{Shape, Tool};
+                    let tool = if what == "blur" { Tool::Blur } else { Tool::Cut };
+                    let mut a = Annotation::start(tool, from, self.theme.accent, tool.default_size());
+                    if let Shape::Cut { b, d, .. } = &mut a.shape {
+                        (*b, *d) = ((from.0 + 800.0, from.1 + 500.0), (p.0 - from.0 - 400.0, p.1 - from.1 - 250.0));
+                    } else {
+                        a.drag_to(p);
+                    }
+                    e.mode = super::Mode::Draw(tool);
+                    e.annotations = vec![a];
+                }
+                _ => {}
+            }
+            self.redraw_all();
             return;
         }
         // Zooms 1.2×–5× while circling, so both filters and all offsets come up.

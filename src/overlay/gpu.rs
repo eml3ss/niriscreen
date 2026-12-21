@@ -7,7 +7,8 @@
 //! all 8 MB of it for every frame.
 //!
 //! Starting EGL takes a while, so it happens on a thread, and only when Ctrl goes down
-//! (every zoom starts with it): plain screenshots never wait for it or pay for it.
+//! (every zoom starts with it) or a drawing tool is picked: plain screenshots never wait
+//! for it or pay for it.
 //! Without a usable driver the overlay stays on the shm path.
 
 use anyhow::{Context as _, Result, anyhow, bail};
