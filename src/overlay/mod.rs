@@ -174,7 +174,8 @@ struct App {
     watcher: Option<notify::RecommendedWatcher>,
     reload_tx: Option<calloop::channel::Sender<()>>,
     text: Text,
-    /// The magnifier's zoom, None while it is off, and the one it comes back with.
+    /// Picture pixels across the magnifier, None while it is off, and the number it comes
+    /// back with.
     magnifier: Option<u32>,
     magnifier_last: u32,
     /// Touchpad scrolling not yet worth a notch.
@@ -268,7 +269,7 @@ pub fn select(
 ) -> Result<Selection> {
     let show_cursor = show_cursor && with_cursor.is_some();
     let (theme, text) = preloaded.join().map_err(|_| anyhow!("loading the theme failed"))??;
-    let magnifier = theme.magnifier.zoom;
+    let magnifier = theme.magnifier.pixels.clamp(3, 61) | 1;
 
     let (conn, gpu) = match warm {
         // The card may have lost its memory while waiting (a suspend): look before using it.
@@ -459,9 +460,9 @@ impl App {
                         Err(e) => eprintln!("niriscreen: {e:#}"),
                     }
                 }
-                if theme.magnifier.zoom != self.theme.magnifier.zoom {
-                    self.magnifier_last = theme.magnifier.zoom;
-                    self.magnifier = self.magnifier.map(|_| theme.magnifier.zoom);
+                if theme.magnifier.pixels != self.theme.magnifier.pixels {
+                    self.magnifier_last = theme.magnifier.pixels.clamp(3, 61) | 1;
+                    self.magnifier = self.magnifier.map(|_| self.magnifier_last);
                 }
                 self.theme = theme;
                 for s in &mut self.surfaces {

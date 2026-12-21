@@ -345,7 +345,7 @@ pub struct Scene<'a> {
     /// Where the selection's size label may go (this surface's coordinates; may be off
     /// this surface when the selection starts on another output).
     pub label_area: Rect,
-    /// Screen pixels per picture pixel in the magnifier; None hides it.
+    /// Picture pixels across the magnifier; None hides it.
     pub magnifier: Option<u32>,
     /// Edit mode (toolbar and annotations), in this surface's coordinates.
     pub edit: Option<EditView>,
@@ -407,7 +407,7 @@ pub enum Item {
     VLine(f32),
     /// Drawn next to the pointer (`cx`, `cy`), showing the picture around (`sx`, `sy`)
     /// (the same point unless zoomed).
-    Magnifier { cx: f64, cy: f64, sx: f64, sy: f64, zoom: u32 },
+    Magnifier { cx: f64, cy: f64, sx: f64, sy: f64, pixels: u32 },
     Annot(Annotation),
     Caret { x: f32, y: f32, h: f32, color: Color },
     /// Dashed frame around a shape; `handles` adds corner squares (resize mode).
@@ -464,10 +464,10 @@ pub fn items(s: &Scene) -> Vec<Item> {
             out.push(Item::HLine(cy.floor() as f32));
             out.push(Item::VLine(cx.floor() as f32));
         }
-        if let (Some(zoom), true) = (s.magnifier, t.magnifier.enabled) {
+        if let (Some(pixels), true) = (s.magnifier, t.magnifier.enabled) {
             // Shown at the pointer, reading the picture under it.
             let (sx, sy) = v.inv((cx, cy));
-            out.push(Item::Magnifier { cx, cy, sx, sy, zoom });
+            out.push(Item::Magnifier { cx, cy, sx, sy, pixels });
         }
     }
 
@@ -543,8 +543,8 @@ pub fn bounds(s: &Scene, item: &Item) -> IRect {
         }
         Item::HLine(y) => IRect::new(0, *y as i32, w as i32, 1),
         Item::VLine(x) => IRect::new(*x as i32, 0, 1, h as i32),
-        Item::Magnifier { cx, cy, sx, sy, zoom } => {
-            let m = magnifier_layout(s, *cx, *cy, *sx, *sy, *zoom);
+        Item::Magnifier { cx, cy, sx, sy, pixels } => {
+            let m = magnifier_layout(s, *cx, *cy, *sx, *sy, *pixels);
             IRect::around(m.bounds, t.border_width.max(1.0) as f64 + 2.0)
         }
         // Zoomed blur / pixelate snap to whole content pixels: up to one zoomed pixel more.
@@ -736,7 +736,7 @@ fn paint_item(s: &Scene, item: &Item, tg: &mut Target, region: IRect) {
             let h = s.size().1 as f32;
             tg.fill_rect(tg.rect(*x, 0.0, 1.0, h), &paint(t.crosshair()));
         }
-        Item::Magnifier { cx, cy, sx, sy, zoom } => magnifier(s, tg, *cx, *cy, *sx, *sy, *zoom),
+        Item::Magnifier { cx, cy, sx, sy, pixels } => magnifier(s, tg, *cx, *cy, *sx, *sy, *pixels),
         Item::Annot(a) => {
             let (ox, oy) = (tg.ox, tg.oy);
             let v = s.view;
@@ -1159,25 +1159,28 @@ struct MagnifierLayout {
     bounds: Rect,
 }
 
-/// Zooms the wheel steps through; less than the first turns the magnifier off.
-const MAGNIFIER_ZOOMS: [u32; 11] = [2, 3, 4, 6, 8, 10, 12, 16, 20, 24, 32];
+/// Fewest picture pixels across the magnifier; less turns it off.
+const MAGNIFIER_MIN: u32 = 5;
+/// The wheel does not grow the magnifier beyond this many screen pixels.
+const MAGNIFIER_MAX_SIDE: u32 = 400;
 
-/// The magnifier's zoom after one notch up or down from `zoom` (None: off). `last` is
-/// the zoom it comes back with.
-pub fn magnifier_step(zoom: Option<u32>, last: u32, up: bool) -> Option<u32> {
-    match (zoom, up) {
+/// The magnifier's size (picture pixels across, odd) after one notch up or down from
+/// `size` (None: off). `last` is the size it comes back with, `zoom` the theme's.
+pub fn magnifier_step(size: Option<u32>, last: u32, zoom: u32, up: bool) -> Option<u32> {
+    match (size, up) {
         (None, true) => Some(last),
         (None, false) => None,
-        (Some(z), true) => MAGNIFIER_ZOOMS.into_iter().find(|&n| n > z).or(Some(z)),
-        (Some(z), false) => MAGNIFIER_ZOOMS.into_iter().rev().find(|&n| n < z),
+        (Some(n), true) if (n + 2) * zoom.clamp(2, 32) > MAGNIFIER_MAX_SIDE => Some(n),
+        (Some(n), true) => Some(n + 2),
+        (Some(n), false) => (n >= MAGNIFIER_MIN + 2).then(|| n - 2),
     }
 }
 
-fn magnifier_layout(s: &Scene, cx: f64, cy: f64, sx: f64, sy: f64, zoom: u32) -> MagnifierLayout {
+fn magnifier_layout(s: &Scene, cx: f64, cy: f64, sx: f64, sy: f64, pixels: u32) -> MagnifierLayout {
     let t = s.theme;
-    // The circle keeps the theme's size: another zoom shows more or fewer pixels in it.
-    let side = ((t.magnifier.pixels.clamp(3, 61) | 1) * t.magnifier.zoom.clamp(2, 32)) as i64;
-    let zoom = zoom.clamp(2, 32) as i64;
+    let zoom = t.magnifier.zoom.clamp(2, 32) as i64;
+    // An odd number of pixels, so there is a centre one.
+    let side = (pixels.clamp(3, 201) | 1) as i64 * zoom;
     let (w, h) = s.size();
     let (w, h) = (w as f32, h as f32);
 
@@ -1200,12 +1203,12 @@ fn magnifier_layout(s: &Scene, cx: f64, cy: f64, sx: f64, sy: f64, zoom: u32) ->
     }
     let label_x = (x + (size - readout) / 2.0).floor();
     let bounds = Rect::new(x.min(label_x) as f64, y as f64, readout.max(size) as f64 + 1.0, (size + 6.0 + lh) as f64);
-    MagnifierLayout { x: x as i64, y: y as i64, side, zoom, mid: (side - zoom).div_euclid(2), px, py, label, label_x, bounds }
+    MagnifierLayout { x: x as i64, y: y as i64, side, zoom, mid: (side - zoom) / 2, px, py, label, label_x, bounds }
 }
 
-fn magnifier(s: &Scene, tg: &mut Target, cx: f64, cy: f64, sx: f64, sy: f64, zoom: u32) {
+fn magnifier(s: &Scene, tg: &mut Target, cx: f64, cy: f64, sx: f64, sy: f64, pixels: u32) {
     let t = s.theme;
-    let MagnifierLayout { x, y, side, zoom: z, mid, px, py, label, label_x, .. } = magnifier_layout(s, cx, cy, sx, sy, zoom);
+    let MagnifierLayout { x, y, side, zoom: z, mid, px, py, label, label_x, .. } = magnifier_layout(s, cx, cy, sx, sy, pixels);
 
     // Physical pixels around the cursor, written straight into the target: at a low zoom
     // there are thousands of cells. The grid would hide small ones.
@@ -1215,34 +1218,57 @@ fn magnifier(s: &Scene, tg: &mut Target, cx: f64, cy: f64, sx: f64, sy: f64, zoo
     let (tw, th) = (tg.pm.width() as i64, tg.pm.height() as i64);
     let (left, top) = (x - tg.ox as i64, y - tg.oy as i64);
     let radius = side as f32 / 2.0;
+    // The frame is drawn along, from the distance to the centre: as a path it came out
+    // slightly different in partial repaints.
+    let ring = t.border_width.max(1.0) / 2.0;
+    let out_by = ring.ceil() as i64 + 1;
     let data = tg.pm.data_mut();
-    for ty in top.max(0)..(top + side).min(th) {
+    for ty in (top - out_by).max(0)..(top + side + out_by).min(th) {
         let dy = (ty - top) as f32 + 0.5 - radius;
         let (row, line) = ((ty - top - mid).div_euclid(z), (ty - top - mid).rem_euclid(z) == 0);
-        for tx in left.max(0)..(left + side).min(tw) {
-            // How much of the pixel the circle covers.
-            let dx = (tx - left) as f32 + 0.5 - radius;
-            let cover = (radius - (dx * dx + dy * dy).sqrt() + 0.5).clamp(0.0, 1.0);
-            if cover <= 0.0 {
-                continue;
-            }
-            let (col, side_line) = ((tx - left - mid).div_euclid(z), (tx - left - mid).rem_euclid(z) == 0);
+        // Fully covered columns: `inner` on each side of the middle.
+        let inner = ((radius - ring - 1.0).max(0.0).powi(2) - dy * dy).max(0.0).sqrt().floor();
+        let (in0, in1) = (left + (radius - inner).ceil() as i64, left + (radius + inner).floor() as i64);
+        let end = (left + side + out_by).min(tw);
+        let mut tx = (left - out_by).max(0);
+        while tx < end {
+            let at = tx - left - mid;
+            let (col, on_line) = (at.div_euclid(z), line || at.rem_euclid(z) == 0);
+            // To the end of a cell, or of its grid line, all pixels are alike.
+            let next = if at.rem_euclid(z) == 0 { tx + 1 } else { left + mid + (col + 1) * z };
+            let next = next.min(end);
             let [mut b, mut g, mut r, _] = s.shot.image.pixel(px + col, py + row).unwrap_or([0, 0, 0, 255]);
-            if line || side_line {
+            if on_line {
                 (b, g, r) = (lined(b, grid.b), lined(g, grid.g), lined(r, grid.r));
             }
-            let out: &mut [u8; 4] = (&mut data[((ty * tw + tx) * 4) as usize..][..4]).try_into().unwrap();
             let new = [b, g, r, 255];
-            *out = std::array::from_fn(|c| (new[c] as f32 * cover + out[c] as f32 * (1.0 - cover) + 0.5) as u8);
+            let out = &mut data[((ty * tw + tx) * 4) as usize..((ty * tw + next) * 4) as usize];
+            if tx >= in0 && next <= in1 {
+                out.chunks_exact_mut(4).for_each(|p| p.copy_from_slice(&new));
+            } else {
+                for (i, p) in out.chunks_exact_mut(4).enumerate() {
+                    // How much of the pixel the circle covers.
+                    let dx = (tx - left) as f32 + i as f32 + 0.5 - radius;
+                    let off = (dx * dx + dy * dy).sqrt() - radius;
+                    let p: &mut [u8; 4] = p.try_into().unwrap();
+                    let mut blend = |c: [u8; 4], cover: f32| {
+                        if cover > 0.0 {
+                            *p = std::array::from_fn(|i| (c[i] as f32 * cover + p[i] as f32 * (1.0 - cover) + 0.5) as u8);
+                        }
+                    };
+                    blend(new, (0.5 - off).clamp(0.0, 1.0));
+                    let a = t.accent;
+                    blend([a.b, a.g, a.r, 255], (ring + 0.5 - off.abs()).clamp(0.0, 1.0) * a.a as f32 / 255.0);
+                }
+            }
+            tx = next;
         }
     }
-    // Centre pixel, frame.
+    // Centre pixel.
     let (fx, fy, size, cell) = (x as f32, y as f32, side as f32, z as f32);
     let thin = Stroke { width: 1.5, ..Default::default() };
     let c = SkRect::from_xywh(fx + mid as f32, fy + mid as f32, cell, cell).map(PathBuilder::from_rect);
     tg.stroke_path(c, &paint(t.accent), &thin);
-    let frame = Stroke { width: t.border_width.max(1.0), ..Default::default() };
-    tg.stroke_path(SkRect::from_xywh(fx, fy, size, size).and_then(PathBuilder::from_oval), &paint(t.accent), &frame);
 
     let bgra = s.shot.image.pixel(px, py).unwrap_or([0, 0, 0, 255]);
     pill(s, tg, &label, label_x, fy + size + 6.0, t.surface, t.on_surface);
@@ -1309,7 +1335,7 @@ mod tests {
             selection: sel,
             hover: None,
             label_area: Rect::new(0.0, 0.0, 1920.0, 1080.0),
-            magnifier: Some(8),
+            magnifier: Some(15),
             edit: None,
             fx: &fx,
             view: View::IDENTITY,
@@ -1326,12 +1352,16 @@ mod tests {
             scene((1500.0, 900.0), Some(Rect::from_points((1200.0, 700.0), (1500.0, 900.0)))),
             scene((1300.0, 750.0), Some(Rect::from_points((1290.0, 745.0), (1300.0, 750.0)))),
             scene((1900.0, 20.0), None), // magnifier flips sides
-            // The wheel under a still pointer: other pixels, another size, off, on.
-            Scene { magnifier: Some(6), ..scene((1900.0, 20.0), None) },
-            Scene { magnifier: Some(2), ..scene((1900.0, 20.0), None) },
+            // The wheel under a still pointer: smaller, off, on, big.
+            Scene { magnifier: Some(13), ..scene((1900.0, 20.0), None) },
+            Scene { magnifier: Some(5), ..scene((1900.0, 20.0), None) },
             Scene { magnifier: None, ..scene((1900.0, 20.0), None) },
-            Scene { magnifier: Some(2), ..scene((3.0, 1070.0), None) },
-            Scene { magnifier: Some(32), ..scene((3.0, 1070.0), None) },
+            Scene { magnifier: Some(5), ..scene((3.0, 1070.0), None) },
+            Scene { magnifier: Some(49), ..scene((3.0, 1070.0), None) },
+            Scene { magnifier: Some(49), ..scene((90.0, 990.0), None) },
+            Scene { magnifier: Some(27), ..scene((701.0, 403.0), None) },
+            Scene { magnifier: Some(29), ..scene((712.0, 398.0), None) },
+            Scene { magnifier: Some(9), ..scene((713.0, 399.0), None) },
         ];
         let first = items(&frames[0]);
         let mut pm = full(&frames[0], &first);
@@ -1436,7 +1466,7 @@ mod tests {
                 selection: st.sel,
                 hover: None,
                 label_area: Rect::new(0.0, 0.0, 1920.0, 1080.0),
-                magnifier: Some(8),
+                magnifier: Some(15),
                 edit: Some(EditView {
                     annotations,
                     typing: ed.typing.clone(),
@@ -1808,7 +1838,7 @@ mod tests {
                     selection: dragging.then(|| Rect::from_points((300.0, 200.0), c)),
                     hover: None,
                     label_area: Rect::new(0.0, 0.0, 1920.0, 1080.0),
-                    magnifier: Some(8),
+                    magnifier: Some(15),
                     edit: None,
                     fx: &fx,
                     view: View::IDENTITY,
@@ -1846,7 +1876,7 @@ mod tests {
         let text = Text::load("sans-serif").unwrap();
         let backdrop = Backdrop::new(&shot, 1920, 1080, &theme, View::IDENTITY);
         let fx = FxCache::default();
-        for zoom in MAGNIFIER_ZOOMS {
+        for n in [5, 7, 15, 25, 49] {
             let s = Scene {
                 theme: &theme,
                 text: &text,
@@ -1856,7 +1886,7 @@ mod tests {
                 selection: None,
                 hover: None,
                 label_area: Rect::new(0.0, 0.0, 1920.0, 1080.0),
-                magnifier: Some(zoom),
+                magnifier: Some(n),
                 edit: None,
                 fx: &fx,
                 view: View::IDENTITY,
@@ -1864,41 +1894,41 @@ mod tests {
             };
             let cur = items(&s);
             let pm = full(&s, &cur);
-            let m = magnifier_layout(&s, 700.0, 400.0, 700.0, 400.0, zoom);
-            assert_eq!(m.side, 120, "one size at every zoom");
+            let m = magnifier_layout(&s, 700.0, 400.0, 700.0, 400.0, n);
+            assert_eq!(m.side, n as i64 * 8, "grows with the pixels it shows");
             let at = |x: i64, y: i64| &pm.data()[(((m.y + y) * 1920 + m.x + x) * 4) as usize..][..3];
             // Cells left and right of the centre one, off the grid lines.
-            for col in [-(40 / m.zoom).max(1), (40 / m.zoom).max(1)] {
+            for col in [-(n as i64 / 2 - 1), n as i64 / 2 - 1] {
                 let x = m.mid + col * m.zoom + m.zoom / 2;
-                assert_eq!(at(x, m.mid + m.zoom / 2), &shot.image.pixel(700 + col, 400).unwrap()[..3], "zoom {zoom}, cell {col}");
+                assert_eq!(at(x, m.mid + m.zoom / 2), &shot.image.pixel(700 + col, 400).unwrap()[..3], "{n} pixels, cell {col}");
             }
             // A circle: the box's corners show what is behind it.
             let behind = &backdrop.dim.data()[(((m.y + 2) * 1920 + m.x + 2) * 4) as usize..][..3];
-            assert_eq!(at(2, 2), behind, "zoom {zoom}: corner");
+            assert_eq!(at(2, 2), behind, "{n} pixels: corner");
             let mut buf = pm.clone();
             let t0 = Instant::now();
             for _ in 0..50 {
                 repaint(&s, &cur, bounds(&s, cur.iter().find(|i| matches!(i, Item::Magnifier { .. })).unwrap()), buf.data_mut(), 1920, 1080);
             }
-            println!("magnifier {zoom}x: repaint {:.3} ms", t0.elapsed().as_secs_f64() * 20.0);
+            println!("magnifier {n}: repaint {:.3} ms", t0.elapsed().as_secs_f64() * 20.0);
             if let Ok(dir) = std::env::var("LOOK") {
-                std::fs::write(format!("{dir}/m{zoom}.raw"), pm.data()).unwrap();
+                std::fs::write(format!("{dir}/m{n}.raw"), pm.data()).unwrap();
             }
         }
     }
 
     #[test]
     fn wheel_steps_the_magnifier_and_turns_it_off() {
-        let (mut z, mut seen) = (Some(8), vec![]);
-        while let Some(n) = z {
+        let (mut size, mut seen) = (Some(15), vec![]);
+        while let Some(n) = size {
             seen.push(n);
-            z = magnifier_step(z, n, false);
+            size = magnifier_step(size, n, 8, false);
         }
-        assert_eq!(seen, [8, 6, 4, 3, 2], "then off");
-        assert_eq!(magnifier_step(None, 2, false), None);
-        assert_eq!(magnifier_step(None, 2, true), Some(2), "back where it went off");
-        assert_eq!(magnifier_step(Some(7), 7, true), Some(8), "any zoom of the theme");
-        assert_eq!(magnifier_step(Some(32), 32, true), Some(32));
+        assert_eq!(seen, [15, 13, 11, 9, 7, 5], "then off");
+        assert_eq!(magnifier_step(None, 5, 8, false), None);
+        assert_eq!(magnifier_step(None, 5, 8, true), Some(5), "back where it went off");
+        assert_eq!(magnifier_step(Some(49), 49, 8, true), Some(49), "big enough");
+        assert_eq!(magnifier_step(Some(61), 61, 8, true), Some(61), "a bigger one of the theme stays");
     }
 
     #[test]
@@ -1952,7 +1982,7 @@ mod tests {
                 selection: Some(Rect::new(610.0, 340.0, 200.5, 120.25)),
                 hover: None,
                 label_area: Rect::new(0.0, 0.0, 1920.0, 1080.0),
-                magnifier: Some(8),
+                magnifier: Some(15),
                 edit: Some(EditView {
                     annotations: vec![
                         Annotation { shape: Shape::Marker { pts: vec![(640.0, 350.0), (700.0, 420.0)] }, color: red, size: 12.0 },
@@ -2020,7 +2050,7 @@ mod tests {
             selection: sel,
             hover: None,
             label_area: Rect::new(0.0, 0.0, 1920.0, 1080.0),
-            magnifier: Some(8),
+            magnifier: Some(15),
             edit: None,
             fx: &fx,
             view,
