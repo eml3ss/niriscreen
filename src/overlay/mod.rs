@@ -269,7 +269,8 @@ pub fn select(
 ) -> Result<Selection> {
     let show_cursor = show_cursor && with_cursor.is_some();
     let (theme, text) = preloaded.join().map_err(|_| anyhow!("loading the theme failed"))??;
-    let magnifier = theme.magnifier.pixels.clamp(3, 61) | 1;
+    let magnifier_file = crate::paths::state_dir().join("magnifier.json");
+    let magnifier = LastMagnifier::load(&magnifier_file, &theme);
 
     let (conn, gpu) = match warm {
         // The card may have lost its memory while waiting (a suspend): look before using it.
@@ -305,8 +306,8 @@ pub fn select(
         watcher: None,
         reload_tx: None,
         text,
-        magnifier: Some(magnifier),
-        magnifier_last: magnifier,
+        magnifier: magnifier.on.then_some(magnifier.size),
+        magnifier_last: magnifier.size,
         scrolled: 0.0,
         stats: std::env::var_os("NIRISCREEN_DEBUG").map(|_| Stats {
             since: std::time::Instant::now(),
@@ -431,7 +432,47 @@ pub fn select(
             gpu.release(c);
         }
     }
+    let left = LastMagnifier { on: app.magnifier.is_some(), size: app.magnifier_last, ..LastMagnifier::of(&app.theme) };
+    if left != magnifier
+        && let Err(e) = left.save(&magnifier_file)
+    {
+        eprintln!("niriscreen: magnifier size not kept: {e:#}");
+    }
     Ok(result)
+}
+
+/// The magnifier as the wheel (or M) left it, for the next capture.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+struct LastMagnifier {
+    on: bool,
+    /// Picture pixels across.
+    size: u32,
+    /// The theme's size and zoom then: once they are changed, the theme counts again.
+    theme: (u32, u32),
+}
+
+impl LastMagnifier {
+    fn of(theme: &Theme) -> Self {
+        let m = &theme.magnifier;
+        Self { on: true, size: m.pixels.clamp(3, 61) | 1, theme: (m.pixels, m.zoom) }
+    }
+
+    /// The theme's when nothing (usable) is kept.
+    fn load(file: &Path, theme: &Theme) -> Self {
+        let fresh = Self::of(theme);
+        std::fs::read_to_string(file)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Self>(&t).ok())
+            .filter(|m| m.theme == fresh.theme && (3..=201).contains(&m.size))
+            .unwrap_or(fresh)
+    }
+
+    fn save(&self, file: &Path) -> Result<()> {
+        if let Some(dir) = file.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        Ok(std::fs::write(file, serde_json::to_string(self)?)?)
+    }
 }
 
 impl App {
@@ -939,5 +980,26 @@ impl App {
             None => o,
         };
         self.choose(rect);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn magnifier_is_kept_until_the_theme_changes_it() {
+        let file = std::env::temp_dir().join(format!("niriscreen-magnifier-{}.json", std::process::id()));
+        let mut theme = Theme::default();
+        let fresh = LastMagnifier::of(&theme);
+        assert_eq!(LastMagnifier::load(&file, &theme), fresh, "nothing kept yet");
+        let left = LastMagnifier { on: false, size: 31, ..fresh };
+        left.save(&file).unwrap();
+        assert_eq!(LastMagnifier::load(&file, &theme), left);
+        theme.magnifier.pixels = 21;
+        assert_eq!(LastMagnifier::load(&file, &theme).size, 21, "changed in the settings since");
+        std::fs::write(&file, "{oops").unwrap();
+        assert_eq!(LastMagnifier::load(&file, &theme), LastMagnifier::of(&theme));
+        std::fs::remove_file(file).ok();
     }
 }
