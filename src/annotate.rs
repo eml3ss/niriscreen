@@ -5,9 +5,12 @@
 //! (physical pixels, `scale` > 1 on HiDPI), so what you see is what gets saved.
 //!
 //! Blur and pixelate sample the original screenshot, not what was drawn before them, so a
-//! patch looks the same however the screen is repainted. Pixelate reads only its own
-//! rectangle; blur also reads a little around it ([`context_margin`]), like a blur of the
-//! whole picture shown through the rectangle.
+//! patch looks the same however the screen is repainted. Both read a little around their
+//! rectangle ([`context_margin`]), like an effect on the whole picture shown through it.
+//!
+//! They hide what is under them for good: a plain blur or mosaic of text can be undone by
+//! blurring every guess the same way and comparing, so the picture is scrambled with
+//! secret randomness first ([`scrambled`]).
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -445,6 +448,9 @@ pub struct Canvas<'a, 'b> {
     pub scale: f32,
     pub ox: i32,
     pub oy: i32,
+    /// Where the full picture lies in the whole layout, in its pixels: keeps the
+    /// scrambling under blur and pixelate the same on the overlay and in the capture.
+    pub origin: (i32, i32),
 }
 
 impl Canvas<'_, '_> {
@@ -494,12 +500,14 @@ struct FxKey {
     h: i32,
     strength: i32,
     pixelate: bool,
+    /// See [`Canvas::origin`].
+    origin: (i32, i32),
 }
 
 impl FxKey {
-    fn new(src: &Pixmap, area: [i32; 4], strength: i32, pixelate: bool) -> Self {
+    fn new(src: &Pixmap, area: [i32; 4], strength: i32, pixelate: bool, origin: (i32, i32)) -> Self {
         let [x, y, w, h] = area;
-        Self { src: (src.data().as_ptr() as usize, src.width(), src.height()), x, y, w, h, strength, pixelate }
+        Self { src: (src.data().as_ptr() as usize, src.width(), src.height()), x, y, w, h, strength, pixelate, origin }
     }
 }
 
@@ -526,9 +534,21 @@ impl FxCache {
     }
 }
 
-/// Blur radius in pixels for a blur `strength` (the tool size in pixels).
+/// Blur radius in pixels for a blur `strength` (the tool size in pixels). A weaker blur
+/// would show the single pieces of the scrambled picture.
 fn blur_radius(strength: i32) -> usize {
-    (strength as usize).max(1)
+    strength.max(8) as usize
+}
+
+/// Side of the scrambled picture's pieces, for an effect of `strength`.
+fn grain(strength: i32) -> i32 {
+    (strength / 2).max(4)
+}
+
+/// How far, at most, a piece's colour comes from. Far more than a letter is wide, so that
+/// only the rough share of each colour around a place is left of what was there.
+fn scatter(strength: i32) -> i32 {
+    (strength * 3 + 16).max(40)
 }
 
 /// How far (in annotation units) blur reads around its rectangle. Burning annotations
@@ -537,8 +557,17 @@ pub fn context_margin(annotations: &[Annotation]) -> f64 {
     annotations
         .iter()
         .filter_map(|a| match a.shape {
-            // Three box passes of radius `size` reach 3 × size; a little extra for rounding.
-            Shape::Blur { .. } => Some((a.size as f64 * 3.0).ceil() + 2.0),
+            // Three box passes of radius r reach 3 × r; the scrambled picture under them
+            // reads `scatter` further. A little extra for rounding.
+            Shape::Blur { .. } => {
+                let s = a.size.ceil() as i32;
+                Some((3 * blur_radius(s) as i32 + scatter(s) + grain(s)) as f64 + 4.0)
+            }
+            // Its blocks start at its corner: the whole rectangle has to be there.
+            Shape::Pixelate { a: p, b } => {
+                let s = a.size.ceil() as i32;
+                Some((p.0 - b.0).abs().max((p.1 - b.1).abs()).ceil() + (scatter(s) + grain(s)) as f64 + 4.0)
+            }
             // A moved piece comes from up to its displacement away.
             Shape::Cut { d, .. } => Some(d.0.abs().max(d.1.abs()).ceil() + 2.0),
             _ => None,
@@ -652,9 +681,9 @@ pub fn paint(a: &Annotation, cv: &mut Canvas, text: &Text, source: &Pixmap, fx: 
             }
             let strength = ((s * cv.scale).round() as i32).max(2);
             let key = if pixelate {
-                FxKey::new(source, [x0, y0, x1 - x0, y1 - y0], strength, true)
+                FxKey::new(source, [x0, y0, x1 - x0, y1 - y0], strength, true, cv.origin)
             } else {
-                FxKey::new(source, [0, 0, source.width() as i32, source.height() as i32], strength, false)
+                FxKey::new(source, [0, 0, source.width() as i32, source.height() as i32], strength, false, cv.origin)
             };
             let patch = fx.get(key, || if pixelate { pixelated(source, key) } else { blurred(source, key) });
             blit_patch(cv.pm, &patch, key, [x0, y0, x1, y1], cv.ox, cv.oy);
@@ -702,7 +731,7 @@ fn cut_pixels(pm: &mut PixmapMut, ox: i32, oy: i32, source: &Pixmap, r: [i32; 4]
 /// exactly as at 1:1, and every screen pixel takes the patch pixel it covers: the
 /// patch stays cached while the view zooms and pans. False for other shapes.
 #[allow(clippy::too_many_arguments)]
-pub fn paint_fx_zoomed(a: &Annotation, pm: &mut PixmapMut, ox: i32, oy: i32, source: &Pixmap, fx: &FxCache, z: f64, t: (f64, f64)) -> bool {
+pub fn paint_fx_zoomed(a: &Annotation, pm: &mut PixmapMut, ox: i32, oy: i32, source: &Pixmap, fx: &FxCache, origin: (i32, i32), z: f64, t: (f64, f64)) -> bool {
     if let Shape::Cut { a: p, b, d } = &a.shape {
         // Content pixels as at 1:1, each screen pixel showing the one it covers.
         let (sw, sh) = (source.width() as i32, source.height() as i32);
@@ -752,9 +781,9 @@ pub fn paint_fx_zoomed(a: &Annotation, pm: &mut PixmapMut, ox: i32, oy: i32, sou
     }
     let strength = (a.size.round() as i32).max(2);
     let k = if pixelate {
-        FxKey::new(source, [x0, y0, x1 - x0, y1 - y0], strength, true)
+        FxKey::new(source, [x0, y0, x1 - x0, y1 - y0], strength, true, origin)
     } else {
-        FxKey::new(source, [0, 0, sw, sh], strength, false)
+        FxKey::new(source, [0, 0, sw, sh], strength, false, origin)
     };
     let patch = fx.get(k, || if pixelate { pixelated(source, k) } else { blurred(source, k) });
     // Patch pixel offset (in bytes) of the content pixel at column x / row y.
@@ -845,10 +874,58 @@ pub(crate) fn par_rows(dst: &mut [u8], stride: usize, rows: usize, f: impl Fn(us
     });
 }
 
-/// Gaussian-like blur (three box passes) of the key's area of the source, edges clamped.
+/// The key's area of the source, irreversibly scrambled, as tightly packed BGRA rows: every
+/// piece of `grain` pixels takes the colour of a random pixel up to `scatter` away. Flat
+/// areas stay flat and the colours stay roughly where they were; what was written or drawn
+/// is gone. The choice hangs on a secret of this process, so nobody can repeat it with
+/// guesses, and on the place in the layout, so it does not flicker while drawing.
+fn scrambled(src: &Pixmap, k: FxKey) -> Vec<u8> {
+    use std::hash::BuildHasher;
+    static SECRET: std::sync::OnceLock<std::hash::RandomState> = std::sync::OnceLock::new();
+    let secret = SECRET.get_or_init(Default::default);
+
+    let (g, reach) = (grain(k.strength), scatter(k.strength));
+    let (sw, sh) = (src.width() as i32, src.height() as i32);
+    let data = src.data();
+    let stride = k.w as usize * 4;
+    let mut out = vec![0u8; stride * k.h as usize];
+    // The layout's pieces: the first one of the area may be cut.
+    let (left, top) = (k.x + k.origin.0, k.y + k.origin.1);
+    par_rows(&mut out, stride, k.h as usize, |first, band| {
+        let mut last = None;
+        for i in 0..band.len() / stride {
+            let gy = (top + (first + i) as i32).div_euclid(g);
+            if last == Some(gy) {
+                band.copy_within((i - 1) * stride..i * stride, i * stride);
+                continue;
+            }
+            last = Some(gy);
+            let row = &mut band[i * stride..(i + 1) * stride];
+            let mut x = 0;
+            while x < k.w {
+                let gx = (left + x).div_euclid(g);
+                let end = ((gx + 1) * g - left).min(k.w);
+                let h = secret.hash_one((gx, gy));
+                let span = (2 * reach + 1) as u64;
+                let (dx, dy) = ((((h >> 32) * span) >> 32) as i32 - reach, (((h & 0xffff_ffff) * span) >> 32) as i32 - reach);
+                let sx = (gx * g + g / 2 - k.origin.0 + dx).clamp(0, sw - 1);
+                let sy = (gy * g + g / 2 - k.origin.1 + dy).clamp(0, sh - 1);
+                let s = ((sy * sw + sx) * 4) as usize;
+                for px in row[x as usize * 4..end as usize * 4].chunks_exact_mut(4) {
+                    px.copy_from_slice(&data[s..s + 4]);
+                }
+                x = end;
+            }
+        }
+    });
+    out
+}
+
+/// Gaussian-like blur (three box passes) of the key's area of the scrambled source, edges
+/// clamped.
 fn blurred(src: &Pixmap, k: FxKey) -> Patch {
     let (w, h) = (k.w as usize, k.h as usize);
-    let mut a = crop_bytes(src, k);
+    let mut a = scrambled(src, k);
     let mut b = vec![0u8; a.len()];
     let r = blur_radius(k.strength);
     // Average = sum × 1/span in 16-bit fixed point, rounded to nearest. Truncating here
@@ -935,12 +1012,12 @@ fn box_cols(src: &[u8], band: &mut [u8], y0: usize, w: usize, h: usize, r: usize
 }
 
 /// Pixelates the key's area: blocks of `strength` pixels from its top-left corner, each the
-/// average of its pixels. Only pixels inside the area are read. The patch holds one BGRA
+/// average of the scrambled source's pixels there. The patch holds one BGRA
 /// value per block; [`blit_patch`] spreads them out.
 fn pixelated(src: &Pixmap, k: FxKey) -> Patch {
     let (w, h, b) = (k.w as usize, k.h as usize, k.strength as usize);
     let (cols, rows) = (w.div_ceil(b), h.div_ceil(b));
-    let sw = src.width() as usize;
+    let src = scrambled(src, k);
     let mut data = vec![0u8; cols * rows * 4];
     par_rows(&mut data, cols * 4, rows, |r0, band| {
         let mut sums = vec![[0u32; 4]; cols];
@@ -948,8 +1025,8 @@ fn pixelated(src: &Pixmap, k: FxKey) -> Patch {
             let (y0, y1) = ((r0 + n) * b, ((r0 + n + 1) * b).min(h));
             sums.fill([0; 4]);
             for y in y0..y1 {
-                let s0 = ((k.y as usize + y) * sw + k.x as usize) * 4;
-                for (s, seg) in sums.iter_mut().zip(src.data()[s0..s0 + w * 4].chunks(b * 4)) {
+                let s0 = y * w * 4;
+                for (s, seg) in sums.iter_mut().zip(src[s0..s0 + w * 4].chunks(b * 4)) {
                     for p in seg.chunks_exact(4) {
                         for c in 0..4 {
                             s[c] += p[c] as u32;
@@ -966,18 +1043,6 @@ fn pixelated(src: &Pixmap, k: FxKey) -> Patch {
         }
     });
     Patch { data, block: b as i32 }
-}
-
-/// The key's area of the source, as tightly packed BGRA rows.
-fn crop_bytes(src: &Pixmap, k: FxKey) -> Vec<u8> {
-    let (w, h) = (k.w as usize, k.h as usize);
-    let sw = src.width() as usize;
-    let mut data = vec![0u8; w * h * 4];
-    for row in 0..h {
-        let s0 = ((k.y as usize + row) * sw + k.x as usize) * 4;
-        data[row * w * 4..(row + 1) * w * 4].copy_from_slice(&src.data()[s0..s0 + w * 4]);
-    }
-    data
 }
 
 /// Copies the `clip` part (`[x0, y0, x1, y1]` in source pixels) of a patch onto the canvas.
@@ -1029,9 +1094,10 @@ pub fn apply(img: &mut Image, annotations: &[Annotation], area: Rect, text: &Tex
     else {
         return;
     };
+    let origin = ((area.x * scale as f64).round() as i32, (area.y * scale as f64).round() as i32);
     let fx = FxCache::default();
     let Some(mut pm) = PixmapMut::from_bytes(&mut img.data, img.width, img.height) else { return };
-    let mut cv = Canvas { pm: &mut pm, scale, ox: 0, oy: 0 };
+    let mut cv = Canvas { pm: &mut pm, scale, ox: 0, oy: 0, origin };
     for a in annotations {
         paint(&a.translated(-area.x, -area.y), &mut cv, text, &source, &fx);
     }
@@ -1107,23 +1173,29 @@ mod tests {
 
     #[test]
     fn blur_in_a_capture_matches_the_overlay() {
+        for (tool, size) in [(Tool::Blur, 12.0), (Tool::Blur, 2.0), (Tool::Pixelate, 12.0)] {
+            capture_matches_the_overlay(tool, size);
+        }
+    }
+
+    fn capture_matches_the_overlay(tool: Tool, size: f32) {
         // The overlay blurs with the whole screen around; a capture of a selection gets
         // the context margin around it and must come out the same.
         let text = Text::load("sans-serif").unwrap();
-        let screen = image(200, 120);
-        let mut a = Annotation::start(Tool::Blur, (50.0, 30.0), Color::rgb(0, 0, 0), 12.0);
-        a.drag_to((120.0, 90.0));
-        let full = Rect::new(0.0, 0.0, 200.0, 120.0);
+        let screen = image(700, 500);
+        let mut a = Annotation::start(tool, (250.0, 230.0), Color::rgb(0, 0, 0), size);
+        a.drag_to((320.0, 290.0));
+        let full = Rect::new(0.0, 0.0, 700.0, 500.0);
         let mut overlay = screen.clone();
         apply(&mut overlay, std::slice::from_ref(&a), full, &text);
 
-        let sel = Rect::new(60.0, 40.0, 100.0, 60.0); // cuts through the blur
+        let sel = Rect::new(263.0, 241.0, 100.0, 60.0); // cuts through the blur
         let pad = context_margin(std::slice::from_ref(&a));
         let outer = Rect::new(sel.x - pad, sel.y - pad, sel.w + 2.0 * pad, sel.h + 2.0 * pad).intersect(&full).unwrap();
         let mut big = screen.crop(outer).unwrap();
         apply(&mut big, std::slice::from_ref(&a), outer, &text);
         let got = big.crop(Rect::new(sel.x - outer.x, sel.y - outer.y, sel.w, sel.h)).unwrap();
-        assert!(got.data == overlay.crop(sel).unwrap().data, "capture differs from the overlay");
+        assert!(got.data == overlay.crop(sel).unwrap().data, "{tool:?} {size}: capture differs from the overlay");
     }
 
     #[test]
@@ -1162,6 +1234,38 @@ mod tests {
     }
 
     #[test]
+    fn effects_do_not_keep_what_was_under_them() {
+        // Two texts of the same amount of ink in the same place: a plain blur or mosaic
+        // gives each its own picture. Here the same letters must be as unlike in two
+        // places (two draws of the randomness) as different letters are.
+        let mut src = Pixmap::new(900, 300).unwrap();
+        src.data_mut().fill(255);
+        let mut dash = |x0: usize, y0: usize, w: usize, h: usize| {
+            for y in y0..y0 + h {
+                src.data_mut()[(y * 900 + x0) * 4..(y * 900 + x0 + w) * 4].chunks_exact_mut(4).for_each(|p| p.copy_from_slice(&[0, 0, 0, 255]));
+            }
+        };
+        for (x, second) in [(150, false), (450, false), (750, true)] {
+            for i in 0..5 {
+                // "E"-like and "3"-like strokes, 8 × 15.
+                let x = x - 30 + i * 12;
+                dash(if second { x + 6 } else { x }, 140, 2, 15);
+                [140, 147, 153].iter().for_each(|&y| dash(x, y, 8, 2));
+            }
+        }
+        for pixelate in [false, true] {
+            let part = |x: i32| {
+                let k = FxKey::new(&src, [x - 48, 128, 96, 36], 12, pixelate, (0, 0));
+                if pixelate { pixelated(&src, k).data } else { blurred(&src, k).data }
+            };
+            let unlike = |a: &[u8], b: &[u8]| a.iter().zip(b).map(|(a, b)| (*a as f64 - *b as f64).powi(2)).sum::<f64>() / a.len() as f64;
+            let (a, b, c) = (part(150), part(450), part(750));
+            assert!(unlike(&a, &b) > 1.0, "the same text comes out differently each time");
+            assert!(unlike(&a, &c) < 30.0 * unlike(&a, &b), "different text does not stand out");
+        }
+    }
+
+    #[test]
     fn blur_keeps_flat_colours() {
         // A flat area must come out of the blur unchanged (no darkening, still opaque),
         // or the blurred rectangle stands out from its surroundings.
@@ -1171,7 +1275,7 @@ mod tests {
                 for px in src.data_mut().chunks_exact_mut(4) {
                     px.copy_from_slice(&[v, v / 2, 255 - v, 255]);
                 }
-                let k = FxKey::new(&src, [0, 0, 300, 200], size as i32, false);
+                let k = FxKey::new(&src, [0, 0, 300, 200], size as i32, false, (0, 0));
                 let out = blurred(&src, k);
                 assert!(out.data.chunks_exact(4).all(|p| p == [v, v / 2, 255 - v, 255]), "value {v}, size {size}");
             }

@@ -739,14 +739,15 @@ fn paint_item(s: &Scene, item: &Item, tg: &mut Target, region: IRect) {
         Item::Annot(a) => {
             let (ox, oy) = (tg.ox, tg.oy);
             let v = s.view;
+            let origin = (s.shot.logical.x.round() as i32, s.shot.logical.y.round() as i32);
             if !v.is_identity() {
                 // Blur / pixelate come from the unzoomed picture, cached while panning.
                 let a = a.zoomed(1.0 / v.z, -v.tx / v.z, -v.ty / v.z);
-                if annotate::paint_fx_zoomed(&a, &mut tg.pm, ox, oy, &s.backdrop.content, s.fx, v.z, (v.tx, v.ty)) {
+                if annotate::paint_fx_zoomed(&a, &mut tg.pm, ox, oy, &s.backdrop.content, s.fx, origin, v.z, (v.tx, v.ty)) {
                     return;
                 }
             }
-            let mut cv = annotate::Canvas { pm: &mut tg.pm, scale: 1.0, ox, oy };
+            let mut cv = annotate::Canvas { pm: &mut tg.pm, scale: 1.0, ox, oy, origin };
             annotate::paint(a, &mut cv, s.text, &s.backdrop.content, s.fx);
         }
         Item::Caret { x, y, h, color } => tg.fill_rect(tg.rect(*x, *y, 1.5, *h), &paint(*color)),

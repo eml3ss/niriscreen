@@ -145,7 +145,10 @@ drops the shape being drawn. Tool keys match physical keys, so they work in any 
 
 Annotations are vector data in global coordinates: they work on a selection spanning
 monitors and are burnt into the capture at full resolution. Blur and pixelate read the original
-screenshot, and so does the smart eraser's colour. `capture.editor = false` (or the switch in the settings) hides the toolbar.
+screenshot, and so does the smart eraser's colour. Both scramble
+it with secret randomness first, so what was under them cannot be worked out by blurring guesses and
+comparing, as with an ordinary blur. The rough brightness and the length of a text still show; the
+smart eraser hides those too. `capture.editor = false` (or the switch in the settings) hides the toolbar.
 
 ## Theme
 
